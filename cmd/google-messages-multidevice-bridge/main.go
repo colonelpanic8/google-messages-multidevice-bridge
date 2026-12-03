@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/api"
+	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/backup"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/bridge"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/push"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/store"
@@ -48,11 +49,20 @@ func run() error {
 	pushSubject := flags.String("push-subject", "https://github.com/colonelpanic8/google-messages-multidevice-bridge", "VAPID subject identifying this deployment to push services")
 	network := flags.String("network", "google-messages", "upstream network: google-messages or whatsapp")
 	offline := flags.Bool("offline", false, "serve stored history without connecting to the upstream network")
+	backupDir := flags.String("backup-dir", "", "directory for periodic database snapshots (disabled when empty)")
+	backupInterval := flags.Duration("backup-interval", 24*time.Hour, "time between database snapshots")
+	backupKeep := flags.Int("backup-keep", 7, "number of database snapshots to retain")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	schedule := backup.Schedule{Dir: *backupDir, Interval: *backupInterval, Keep: *backupKeep}
+	if schedule.Dir != "" {
+		if err := schedule.Validate(); err != nil {
+			return err
+		}
 	}
 	storageValue, err := secretValue("GOOGLE_MESSAGES_MULTIDEVICE_BRIDGE_STORAGE_KEY", *storagePass, *storageFile)
 	if err != nil {
@@ -112,6 +122,15 @@ func run() error {
 	if err != nil {
 		_ = listener.Close()
 		return err
+	}
+	if schedule.Dir != "" {
+		backupCtx, stopBackups := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			backup.Run(backupCtx, s, schedule, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })
+		}()
+		defer func() { stopBackups(); <-done }()
 	}
 	return serve(ctx, b, *offline, token, listener, sender)
 }

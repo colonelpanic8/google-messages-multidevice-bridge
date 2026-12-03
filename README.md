@@ -197,7 +197,7 @@ without starting Google. Pairing is intentionally disabled in this mode and the 
 returns 400 for a pairing start. Restart without `--offline` to pair or reconnect.
 
 For a stable service, `pass`-backed flags, Home Manager configuration, network
-guidance, and offline-consistent backups, see [deployment](docs/deployment.md).
+guidance, and scheduled or offline backups, see [deployment](docs/deployment.md).
 
 ## Web client and API
 

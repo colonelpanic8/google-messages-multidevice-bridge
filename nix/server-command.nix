@@ -33,4 +33,12 @@ lib.concatMapStringsSep " " quoteExec (
     "--api-token-file"
     (toString instance.apiTokenFile)
   ]
+  ++ lib.optionals instance.backup.enable [
+    "--backup-dir"
+    (import ./backup-dir.nix instance)
+    "--backup-interval"
+    instance.backup.interval
+    "--backup-keep"
+    (toString instance.backup.keep)
+  ]
 )

@@ -39,6 +39,26 @@
     example = "/run/secrets/bridge-storage-key";
     description = "File containing the permanent base64 storage key (for agenix/sops-nix). Unlike the pass entry it needs no GPG agent, so the service survives a reboot unattended.";
   };
+  backup = {
+    enable = lib.mkEnableOption "periodic snapshots of the live database";
+    directory = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path);
+      default = null;
+      defaultText = lib.literalExpression ''"''${dirOf database}/backups"'';
+      description = "Directory for timestamped snapshots. Snapshots stay encrypted with the storage key, so restoring one also needs that key.";
+    };
+    interval = lib.mkOption {
+      type = lib.types.str;
+      default = "24h";
+      example = "6h";
+      description = "Time between snapshots, as a Go duration.";
+    };
+    keep = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 7;
+      description = "Number of snapshots to retain; older ones are deleted.";
+    };
+  };
   apiTokenFile = lib.mkOption {
     type = lib.types.nullOr (lib.types.either lib.types.str lib.types.path);
     default = null;
