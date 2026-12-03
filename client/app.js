@@ -41,6 +41,7 @@ import {
   newerFirst,
   newestMessage,
   others,
+  participantByID,
   participantList,
   quoteAuthor,
   quoteSnippet,
@@ -59,6 +60,9 @@ import {
   summarizeHistory,
   threadOutbox,
   typedRecipient,
+  upsertConversationOrder,
+  URL_HINT,
+  visibleIndexRange,
 } from "/view.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -84,10 +88,18 @@ let token = "",
 let selected = "",
   composing = false;
 const conversations = new Map();
+const dirtyConversations = new Set();
 let conversationOrder,
-  lastListQuery = "";
+  lastListQuery = "",
+  listRenderedDay = "",
+  listStructureDirty = true,
+  renderedSelected = "";
 const outbox = new Map();
-let outboxVersion = 0;
+const outboxVersions = new Map();
+const outboxVersionFor = (id) => outboxVersions.get(id) || 0;
+const bumpOutboxVersion = (id) => {
+  if (id) outboxVersions.set(id, (outboxVersions.get(id) || 0) + 1);
+};
 const historyJobs = new Map();
 const threads = new Map();
 let conversationCursor = 0,
@@ -142,12 +154,17 @@ function el(tag, text, className) {
   if (className) node.className = className;
   return node;
 }
+const iconTemplates = new Map();
 function icon(name) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  use.setAttribute("href", `#i-${name}`);
-  svg.append(use);
-  return svg;
+  let template = iconTemplates.get(name);
+  if (!template) {
+    template = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#i-${name}`);
+    template.append(use);
+    iconTemplates.set(name, template);
+  }
+  return template.cloneNode(true);
 }
 function button(text, className, onClick) {
   const node = el("button", text, className);
@@ -181,14 +198,55 @@ function animateIn(node) {
 // that moved slide into place instead of jumping. Every read comes before the
 // first write: a read after an animation has started re-resolves the style of
 // every row animated so far, which froze a long list for seconds per reorder.
-function measureRows(nodes) {
+// Only rows on screen before or after the reorder can animate, so measuring
+// just those avoids O(N) layout queries on long conversation lists.
+function measureRows(container, order) {
   if (stillMotion.matches || !presenting) return undefined;
+  const children = container.children;
+  const count = children.length;
+  if (!count) return undefined;
+  const view = container.getBoundingClientRect();
+  let start, end;
+  if (container.scrollTop === 0) {
+    start = 0;
+    end = -1;
+    for (let i = 0; i < count; i++) {
+      if (children[i].getBoundingClientRect().top >= view.bottom) break;
+      end = i;
+    }
+  } else {
+    [start, end] = visibleIndexRange(
+      count,
+      (index) => children[index].getBoundingClientRect(),
+      view.top,
+      view.bottom,
+    );
+  }
+  const candidates = new Set();
+  const margin = 4;
+  const fromStart = Math.max(0, start - margin);
+  const fromEnd = Math.min(count - 1, Math.max(end, start) + margin);
+  for (let i = fromStart; i <= fromEnd; i++) candidates.add(children[i]);
+  const toEnd = Math.min(order.length - 1, Math.max(end, start) + margin);
+  for (let i = fromStart; i <= toEnd; i++) {
+    const node = order[i];
+    if (node && node.parentNode === container) candidates.add(node);
+  }
+  if (order.length < count && end >= order.length - margin) {
+    const visible = Math.max(1, end - start + 1);
+    const tailStart = Math.max(0, order.length - visible - margin * 2);
+    for (let i = tailStart; i < order.length; i++) {
+      const node = order[i];
+      if (node && node.parentNode === container) candidates.add(node);
+    }
+  }
   const before = new Map();
-  for (const node of nodes) before.set(node, node.getBoundingClientRect().top);
+  for (const node of candidates)
+    before.set(node, node.getBoundingClientRect().top);
   return before;
 }
 function slideRows(before, container) {
-  if (!before) return;
+  if (!before || !before.size) return;
   const view = container.getBoundingClientRect();
   const rows = [];
   for (const [node, from] of before) {
@@ -339,6 +397,8 @@ function loadThread(id, before = "", { limit = 100, quiet = false } = {}) {
       if (viewedPreview?.conversationID === id)
         void updateImageViewer(entry.messages.get(viewedPreview.messageID));
       entry.layout = undefined;
+      entry.dirtyKeys?.clear();
+      entry.layoutVersion = (entry.layoutVersion || 0) + 1;
       if (before || !entry.fetched) entry.before = page.next_before || "";
       entry.fetched = true;
       if (id === selected) {
@@ -371,12 +431,14 @@ function loadAll({ track = (key, work) => work({}) } = {}) {
     ]);
     if (requestGeneration !== generation) return;
     conversations.clear();
+    dirtyConversations.clear();
     conversationOrder = undefined;
+    listStructureDirty = true;
     for (const conversation of cs.conversations || [])
       conversations.set(conversation.id, conversation);
     conversationCursor = cs.cursor || 0;
     outbox.clear();
-    outboxVersion++;
+    outboxVersions.clear();
     for (const item of os.outbox || []) outbox.set(item.id, item);
     outboxCursor = os.cursor || 0;
     if (!hs.error) {
@@ -419,11 +481,16 @@ function loadAll({ track = (key, work) => work({}) } = {}) {
   return pending;
 }
 
+let statusSignature = "";
 function applyStatus(next) {
+  const nextStatus = next || {};
+  const nextSignature = JSON.stringify(nextStatus);
+  if (nextSignature === statusSignature && status.state) return;
+  statusSignature = nextSignature;
   const previousEpoch = currentSessionEpoch;
   const previousState = providerState;
   const previous = status;
-  status = next || {};
+  status = nextStatus;
   if (previous.state) notifyOutage(previous.outage, status.outage);
   providerState = status.state || "offline";
   currentSessionEpoch = status.session_epoch || 0;
@@ -445,6 +512,15 @@ async function pollStatus() {
   }
 }
 
+function addReplyRef(replyRefs, targetID, rowKey) {
+  let set = replyRefs.get(targetID);
+  if (!set) {
+    set = new Set();
+    replyRefs.set(targetID, set);
+  }
+  set.add(rowKey);
+}
+
 function applyEvent(event) {
   const id = event.id || 0;
   const data = event.data || {};
@@ -452,7 +528,11 @@ function applyEvent(event) {
     case "conversation":
       if (id > conversationCursor) {
         conversations.set(event.entity_id, data);
-        conversationOrder = undefined;
+        dirtyConversations.add(event.entity_id);
+        if (conversationOrder && dirtyConversations.size > 4) {
+          conversationOrder = undefined;
+          listStructureDirty = true;
+        }
         invalidate("list");
         if (event.entity_id === selected) {
           invalidate("thread", "compose");
@@ -464,9 +544,34 @@ function applyEvent(event) {
     case "message": {
       const entry = threads.get(data.conversation_id);
       if (!entry) break;
+      const previous = entry.messages.get(event.entity_id);
       if (applyMessageEvent(entry, event)) {
         void updateImageViewer(data);
-        entry.layout = undefined;
+        entry.layoutVersion = (entry.layoutVersion || 0) + 1;
+        const key = `m:${event.entity_id}`;
+        const existingRow = entry.layout?.byKey.get(key);
+        if (
+          existingRow &&
+          previous &&
+          previous.time === data.time &&
+          previous.direction === data.direction &&
+          previous.sender_id === data.sender_id
+        ) {
+          existingRow.message = data;
+          if (previous.reply_to !== data.reply_to) {
+            if (previous.reply_to)
+              entry.layout.replyRefs.get(previous.reply_to)?.delete(key);
+            if (data.reply_to)
+              addReplyRef(entry.layout.replyRefs, data.reply_to, key);
+          }
+          (entry.dirtyKeys ??= new Set()).add(key);
+          const quoters = entry.layout.replyRefs.get(event.entity_id);
+          if (quoters)
+            for (const quoterKey of quoters) entry.dirtyKeys.add(quoterKey);
+        } else {
+          entry.layout = undefined;
+          entry.dirtyKeys?.clear();
+        }
         if (data.conversation_id === selected) {
           invalidate("thread", "compose");
           scheduleReadReceipt();
@@ -478,15 +583,12 @@ function applyEvent(event) {
       if (id > outboxCursor) {
         const previous = outbox.get(event.entity_id);
         outbox.set(event.entity_id, data);
-        outboxVersion++;
-        if (
-          [previous, data].some(
-            (item) =>
-              item &&
-              (item.request?.conversation_id || item.conversation_id) ===
-                selected,
-          )
-        )
+        const prevConv =
+          previous?.request?.conversation_id || previous?.conversation_id;
+        const nextConv = data.request?.conversation_id || data.conversation_id;
+        bumpOutboxVersion(prevConv);
+        if (nextConv !== prevConv) bumpOutboxVersion(nextConv);
+        if (prevConv === selected || nextConv === selected)
           invalidate("thread");
         maybeSelectCreatedConversation();
       }
@@ -502,6 +604,7 @@ function applyEvent(event) {
         typingUntil = Date.now() + 5000;
         typingConversation = data.conversation_id || event.entity_id;
       } else typingUntil = 0;
+      syncTypingIndicator();
       return;
     default:
       break;
@@ -563,9 +666,14 @@ async function stream(currentGeneration) {
 
 const listNodes = new Map();
 let listRendered = false;
+$("conversations").onclick = (event) => {
+  const row = event.target.closest?.("button.conversation");
+  if (row?.dataset.id) void select(row.dataset.id);
+};
 function buildConversationNode(conversation) {
   const node = el("button", undefined, "conversation");
   node.type = "button";
+  node.dataset.id = conversation.id;
   node.append(
     el("div", undefined, "avatar"),
     el("span", undefined, "name"),
@@ -573,92 +681,168 @@ function buildConversationNode(conversation) {
     el("span", undefined, "preview"),
     el("span", undefined, "badge"),
   );
-  node.onclick = () => select(conversation.id);
   return node;
 }
-function fillConversationNode(node, conversation) {
+function fillConversationNode(entry, conversation, now) {
+  const node = entry.node;
   node.className = `conversation${conversation.id === selected ? " active" : ""}${
     conversation.unread ? " unread" : ""
   }${conversation.read_only ? " previous-session" : ""}`;
   const [avatar, name, time, preview, badge] = node.children;
-  fillAvatar(avatar, conversation);
-  name.textContent = displayName(conversation);
-  time.textContent = listTime(conversation.updated);
+  const label = displayName(conversation);
+  const avatarKey = `${label}\0${isGroup(conversation)}`;
+  if (entry.avatarKey !== avatarKey) {
+    fillAvatar(avatar, conversation);
+    entry.avatarKey = avatarKey;
+  }
+  name.textContent = label;
+  time.textContent = listTime(conversation.updated, now);
   preview.textContent = previewLine(conversation);
   badge.hidden = !conversation.unread;
 }
+function conversationSignature(conversation, day) {
+  return [
+    displayName(conversation),
+    previewLine(conversation),
+    conversation.updated,
+    day,
+    conversation.unread,
+    conversation.read_only,
+    conversation.id === selected,
+    conversation.participants?.length,
+  ].join("|");
+}
+function syncConversationEntry(conversation, day, now, freshNodes) {
+  let entry = listNodes.get(conversation.id);
+  if (!entry) {
+    entry = {
+      node: buildConversationNode(conversation),
+      signature: "",
+      avatarKey: "",
+    };
+    listNodes.set(conversation.id, entry);
+    if (listRendered) freshNodes.push(entry.node);
+  }
+  const signature = conversationSignature(conversation, day);
+  if (entry.signature !== signature) {
+    fillConversationNode(entry, conversation, now);
+    entry.signature = signature;
+  }
+  return entry.node;
+}
 function renderList() {
-  const items = filterConversations(
-    (conversationOrder ??= sortConversations(conversations.values())),
-    $("search").value,
-  );
-  const container = $("conversations");
-  const seen = new Set();
-  const order = [];
-  for (const conversation of items) {
-    seen.add(conversation.id);
-    let entry = listNodes.get(conversation.id);
-    if (!entry) {
-      entry = {
-        node: buildConversationNode(conversation),
-        signature: "",
-        fresh: true,
-      };
-      listNodes.set(conversation.id, entry);
-    }
-    const signature = [
-      displayName(conversation),
-      previewLine(conversation),
-      conversation.updated,
-      conversation.unread,
-      conversation.read_only,
-      conversation.id === selected,
-      conversation.participants?.length,
-    ].join("|");
-    if (entry.signature !== signature) {
-      fillConversationNode(entry.node, conversation);
-      entry.signature = signature;
-    }
-    order.push(entry.node);
-  }
-  for (const [id, entry] of listNodes)
-    if (!seen.has(id)) {
-      entry.node.remove();
-      if (!conversations.has(id)) listNodes.delete(id);
-    }
-  reportUnread();
-  const reordered = order.some(
-    (node, index) => container.children[index] !== node,
-  );
   const query = $("search").value;
-  const placed =
-    reordered && query === lastListQuery
-      ? measureRows(order.filter((node) => node.parentNode === container))
-      : undefined;
-  lastListQuery = query;
-  let child = container.firstElementChild;
-  for (const node of order) {
-    if (child === node) {
-      child = child.nextElementSibling;
-      continue;
+  const now = new Date();
+  const day = now.toDateString();
+  if (
+    listRendered &&
+    !listStructureDirty &&
+    !dirtyConversations.size &&
+    query === lastListQuery &&
+    day === listRenderedDay
+  ) {
+    if (renderedSelected !== selected) {
+      for (const id of [renderedSelected, selected]) {
+        if (!id) continue;
+        const entry = listNodes.get(id);
+        const conversation = conversations.get(id);
+        if (entry && conversation) {
+          entry.node.classList.toggle("active", id === selected);
+          entry.signature = conversationSignature(conversation, day);
+        }
+      }
+      renderedSelected = selected;
     }
-    container.insertBefore(node, child);
+    return;
   }
-  while (child) {
-    const next = child.nextElementSibling;
-    child.remove();
-    child = next;
+  if (!conversationOrder) {
+    conversationOrder = sortConversations(conversations.values());
+  } else if (dirtyConversations.size) {
+    for (const id of dirtyConversations) {
+      const conversation = conversations.get(id);
+      if (conversation)
+        conversationOrder = upsertConversationOrder(
+          conversationOrder,
+          conversation,
+        );
+    }
   }
-  slideRows(placed, container);
-  if (listRendered)
+  const freshNodes = [];
+  const incrementalOnly =
+    listRendered &&
+    !listStructureDirty &&
+    day === listRenderedDay &&
+    query === lastListQuery;
+  const fullReplace = listStructureDirty || query !== lastListQuery;
+  const items = filterConversations(conversationOrder, query);
+  const container = $("conversations");
+
+  // Measure before any DOM write (text updates or moves) so reading row
+  // positions reuses the previous frame's layout instead of forcing an extra
+  // synchronous layout pass.
+  let reordered = false;
+  let placed;
+  let existing = container.firstElementChild;
+  const useReplace =
+    !items.length ||
+    !existing ||
+    existing.classList.contains("list-empty") ||
+    (fullReplace && items.length < container.childElementCount / 2);
+  if (!useReplace) {
     for (const conversation of items) {
-      const entry = listNodes.get(conversation.id);
-      if (entry?.fresh) animateIn(entry.node);
+      const node = listNodes.get(conversation.id)?.node;
+      if (!node || existing !== node) {
+        reordered = true;
+        break;
+      }
+      existing = existing.nextElementSibling;
     }
-  for (const entry of listNodes.values()) entry.fresh = false;
-  listRendered = true;
-  if (!items.length)
-    container.append(
+    if (!reordered && existing) reordered = true;
+    if (reordered && !fullReplace) {
+      placed = measureRows(
+        container,
+        items.map((conversation) => listNodes.get(conversation.id)?.node),
+      );
+    }
+  }
+
+  let order;
+  if (incrementalOnly) {
+    const toUpdate = new Set(dirtyConversations);
+    if (renderedSelected !== selected) {
+      if (renderedSelected) toUpdate.add(renderedSelected);
+      if (selected) toUpdate.add(selected);
+    }
+    for (const id of toUpdate) {
+      const conversation = conversations.get(id);
+      if (conversation)
+        syncConversationEntry(conversation, day, now, freshNodes);
+    }
+    order = items.map((conversation) => {
+      const entry = listNodes.get(conversation.id);
+      return entry
+        ? entry.node
+        : syncConversationEntry(conversation, day, now, freshNodes);
+    });
+  } else {
+    order = [];
+    for (const conversation of items)
+      order.push(syncConversationEntry(conversation, day, now, freshNodes));
+    if (listNodes.size > conversations.size) {
+      for (const id of listNodes.keys())
+        if (!conversations.has(id)) listNodes.delete(id);
+    }
+  }
+  dirtyConversations.clear();
+  listStructureDirty = false;
+  renderedSelected = selected;
+  listRenderedDay = day;
+  reportUnread();
+
+  lastListQuery = query;
+
+  if (!items.length) {
+    container.replaceChildren(
       el(
         "p",
         conversations.size
@@ -667,6 +851,40 @@ function renderList() {
         "list-empty",
       ),
     );
+    listRendered = true;
+    return;
+  }
+
+  if (useReplace) {
+    const fragment = document.createDocumentFragment();
+    for (const node of order) fragment.append(node);
+    container.replaceChildren(fragment);
+  } else if (reordered) {
+    let child = container.firstElementChild;
+    let batch = null;
+    const flush = () => {
+      if (!batch) return;
+      container.insertBefore(batch, child);
+      batch = null;
+    };
+    for (const node of order) {
+      if (child === node) {
+        flush();
+        child = child.nextElementSibling;
+        continue;
+      }
+      (batch ??= document.createDocumentFragment()).append(node);
+    }
+    flush();
+    while (child) {
+      const next = child.nextElementSibling;
+      child.remove();
+      child = next;
+    }
+    slideRows(placed, container);
+  }
+  if (listRendered) for (const node of freshNodes) animateIn(node);
+  listRendered = true;
 }
 
 let reportedUnread = -1;
@@ -683,17 +901,21 @@ function reportUnread() {
 // --- Thread -----------------------------------------------------------------
 
 const previewCache = new Map();
+const resolvedPreviews = new Map();
 let previewAbort = new AbortController();
 let viewedPreview;
 const previewObserver =
   typeof IntersectionObserver === "function"
-    ? new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting || !entry.target.isConnected) continue;
-          previewObserver.unobserve(entry.target);
-          loadPreview(entry.target);
-        }
-      })
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting || !entry.target.isConnected) continue;
+            previewObserver.unobserve(entry.target);
+            loadPreview(entry.target);
+          }
+        },
+        { root: $("messages"), rootMargin: "200px 0px" },
+      )
     : null;
 function clearPreviews() {
   previewObserver?.disconnect();
@@ -702,6 +924,7 @@ function clearPreviews() {
   for (const pending of previewCache.values())
     pending.then((url) => URL.revokeObjectURL(url)).catch(() => {});
   previewCache.clear();
+  resolvedPreviews.clear();
 }
 function unobservePreviews(node) {
   for (const media of node.querySelectorAll("img.preview, audio.preview"))
@@ -717,7 +940,11 @@ function previewURL(id, mime) {
       .then(async (response) => {
         if (!response.ok) throw new Error("preview unavailable");
         const blob = await response.blob();
-        return URL.createObjectURL(new Blob([blob], { type: mime }));
+        const url = URL.createObjectURL(
+          mime && blob.type !== mime ? new Blob([blob], { type: mime }) : blob,
+        );
+        if (previewCache.get(id) === pending) resolvedPreviews.set(id, url);
+        return url;
       })
       .catch((error) => {
         if (previewCache.get(id) === pending) previewCache.delete(id);
@@ -781,12 +1008,13 @@ function renderAttachment(message, index, readOnly) {
     img.loading = "lazy";
     img.dataset.attachmentId = attachment.id;
     img.dataset.mime = attachment.mime;
-    img.onclick = () =>
-      img.naturalWidth && showImage(img, message, index, readOnly);
+    rowData.set(img, { message, index, readOnly });
     img.onerror = () =>
       bubble.replaceWith(renderFileAttachment(attachment, readOnly));
     bubble.append(img);
-    if (previewObserver) previewObserver.observe(img);
+    const cached = resolvedPreviews.get(attachment.id);
+    if (cached) img.src = cached;
+    else if (previewObserver) previewObserver.observe(img);
     else void loadPreview(img);
     return bubble;
   }
@@ -822,7 +1050,9 @@ function renderFileAttachment(attachment, readOnly) {
     audio.dataset.attachmentId = attachment.id;
     audio.dataset.mime = attachment.mime;
     info.append(audio);
-    if (previewObserver) previewObserver.observe(audio);
+    const cached = resolvedPreviews.get(attachment.id);
+    if (cached) audio.src = cached;
+    else if (previewObserver) previewObserver.observe(audio);
     else void loadPreview(audio);
   }
   node.append(icon(playable ? "mic" : "file"), info);
@@ -937,15 +1167,34 @@ function openExternal(url) {
   window.open(url, "_blank", "noopener");
 }
 function appendHighlighted(parent, text, query) {
+  if (!query) {
+    if (text) parent.append(text);
+    return;
+  }
   for (const run of highlightRuns(text, query))
     parent.append(run.match ? el("mark", run.text) : run.text);
 }
 function textBubble(text, extraClass = "", options = {}) {
   const opts = typeof options === "string" ? { highlight: options } : options;
   const highlight = opts.highlight || "";
-  const bubble = el("div", undefined, `bubble ${extraClass}`.trim());
+  const bubble = el(
+    "div",
+    undefined,
+    extraClass ? `bubble ${extraClass}` : "bubble",
+  );
   const paragraph = el("p");
-  for (const segment of linkify(text, opts)) {
+  const source = String(text || "");
+  if (
+    !highlight &&
+    source &&
+    (!source.includes("@") || (!opts.mentions?.length && !opts.conversation)) &&
+    !URL_HINT.test(source)
+  ) {
+    paragraph.textContent = source;
+    bubble.append(paragraph);
+    return bubble;
+  }
+  for (const segment of linkify(source, opts)) {
     if (segment.href) {
       const link = el("a");
       appendHighlighted(link, segment.text, highlight);
@@ -1013,35 +1262,94 @@ function quickReactions() {
     ...new Set([...recentReactions(), ...DEFAULT_REACTIONS]),
   ].slice(0, QUICK_REACTIONS));
 }
-function reactionPicker(message) {
-  const picker = el("details", undefined, "react");
-  const summary = el("summary");
-  summary.setAttribute("aria-label", "Add reaction");
-  summary.append(icon("emoji"));
-  picker.append(summary);
-  picker.addEventListener("toggle", () => {
+const rowData = new WeakMap();
+let reactionPickerTemplate, replyActionTemplate;
+function reactionPicker() {
+  if (!reactionPickerTemplate) {
+    const picker = el("details", undefined, "react");
+    const summary = el("summary");
+    summary.setAttribute("aria-label", "Add reaction");
+    summary.append(icon("emoji"));
+    picker.append(summary);
+    reactionPickerTemplate = picker;
+  }
+  return reactionPickerTemplate.cloneNode(true);
+}
+function replyActionButton() {
+  if (!replyActionTemplate) {
+    const reply = el("button", undefined, "reply-action");
+    reply.type = "button";
+    reply.append(icon("reply"));
+    reply.title = "Reply";
+    reply.setAttribute("aria-label", "Reply");
+    replyActionTemplate = reply;
+  }
+  return replyActionTemplate.cloneNode(true);
+}
+const ensureBubbleTitle = (event) => {
+  const bubble = event.target?.closest?.(".bubble");
+  if (!bubble || bubble.title || !bubble.dataset.time) return;
+  bubble.title = new Date(bubble.dataset.time).toLocaleString();
+};
+$("rows").addEventListener("mouseover", ensureBubbleTitle);
+$("rows").addEventListener("focusin", ensureBubbleTitle);
+$("rows").addEventListener(
+  "toggle",
+  (event) => {
+    const picker = event.target;
+    if (!picker?.classList?.contains("react")) return;
+    const rowNode = picker.closest(".row");
+    rowNode?.classList.toggle("react-open", picker.open);
     if (!picker.open || picker.childElementCount > 1) return;
+    const messageID = rowData.get(rowNode)?.message?.id;
+    if (!messageID) return;
     const choices = el("div", undefined, "react-choices");
     for (const emoji of quickReactions()) {
       const choice = button(emoji, undefined, () => {
         picker.open = false;
-        void startReaction(message.id, emoji);
+        void startReaction(messageID, emoji);
       });
       choice.setAttribute("aria-label", `React ${emoji}`);
       choices.append(choice);
     }
     const more = button(undefined, "react-more", () => {
       picker.open = false;
-      void openEmojiPicker(message.id);
+      void openEmojiPicker(messageID);
     });
     more.append(icon("search"));
     more.title = "Search all emoji";
     more.setAttribute("aria-label", "Search all emoji");
     choices.append(more);
     picker.append(choices);
-  });
-  return picker;
-}
+  },
+  true,
+);
+$("rows").addEventListener("click", (event) => {
+  const target = event.target;
+  const reply = target.closest?.(".reply-action");
+  if (reply) {
+    const message = rowData.get(reply.closest(".row"))?.message;
+    if (message) startReply(message);
+    return;
+  }
+  const quote = target.closest?.("button.quote");
+  if (quote && !quote.disabled && quote.dataset.targetId) {
+    jumpToMessage(quote.dataset.targetId);
+    return;
+  }
+  const chip = target.closest?.("button.reaction.mine");
+  if (chip) {
+    const messageID = rowData.get(chip.closest(".row"))?.message?.id;
+    if (messageID && chip.dataset.emoji)
+      void startReaction(messageID, chip.dataset.emoji, true);
+    return;
+  }
+  const img = target.closest?.("img.preview");
+  if (img && img.naturalWidth) {
+    const info = rowData.get(img);
+    if (info) showImage(img, info.message, info.index, info.readOnly);
+  }
+});
 function pendingReactionRows(message) {
   const rows = [];
   for (const [key, pending] of pendingReactions) {
@@ -1080,7 +1388,9 @@ function quoteSignature(id, conversation) {
 }
 function quoteNode(id, conversation) {
   const target = storedMessage(conversation.id, id);
-  const node = button(undefined, "quote", () => jumpToMessage(id));
+  const node = el("button", undefined, "quote");
+  node.type = "button";
+  node.dataset.targetId = id;
   const author = quoteAuthor(target, conversation);
   if (author) node.append(el("span", author, "quote-author"));
   node.append(el("span", quoteSnippet(target), "quote-text"));
@@ -1122,11 +1432,11 @@ function buildMessageRow(row, conversation) {
     undefined,
     `row ${direction}${row.first ? " first" : ""}${row.last ? " last" : ""}`,
   );
-  const sender = conversation.participants?.find(
-    (participant) => participant.id === message.sender_id,
-  );
-  if (direction === "incoming" && row.first && isGroup(conversation) && sender)
-    node.append(el("div", sender.name || sender.address, "sender"));
+  rowData.set(node, { message });
+  if (direction === "incoming" && row.first && isGroup(conversation)) {
+    const sender = participantByID(conversation, message.sender_id);
+    if (sender) node.append(el("div", sender.name || sender.address, "sender"));
+  }
   if (message.reply_to && !message.deleted)
     node.append(quoteNode(message.reply_to, conversation));
   const line = el("div", undefined, "bubble-line");
@@ -1135,7 +1445,7 @@ function buildMessageRow(row, conversation) {
   const readOnly = message.read_only || conversation.read_only;
   const bubbleClass = `${message.read_only ? "previous-session" : ""}${
     message.deleted ? " deleted" : ""
-  }`;
+  }`.trim();
   if (message.deleted)
     bubbles.append(textBubble("Message deleted", bubbleClass));
   else if (message.text || message.subject || !attachments.length) {
@@ -1157,18 +1467,13 @@ function buildMessageRow(row, conversation) {
     }
     bubbles.append(bubble);
   }
-  for (const [index] of attachments.entries())
+  for (let index = 0; index < attachments.length; index++)
     bubbles.append(renderAttachment(message, index, message.read_only));
-  for (const bubble of bubbles.children)
-    bubble.title = new Date(message.time).toLocaleString();
+  if (message.time)
+    for (const bubble of bubbles.children) bubble.dataset.time = message.time;
   line.append(bubbles);
-  if (!message.deleted && !readOnly && direction !== "system") {
-    const reply = button(undefined, "reply-action", () => startReply(message));
-    reply.append(icon("reply"));
-    reply.title = "Reply";
-    reply.setAttribute("aria-label", "Reply");
-    line.append(reactionPicker(message), reply);
-  }
+  if (!message.deleted && !readOnly && direction !== "system")
+    line.append(reactionPicker(), replyActionButton());
   node.append(line);
   if (message.reactions?.length) {
     const reactions = el("div", undefined, "reactions");
@@ -1182,9 +1487,11 @@ function buildMessageRow(row, conversation) {
       const chip =
         readOnly || !mine
           ? el("span", label, "reaction")
-          : button(label, "reaction mine", () =>
-              startReaction(message.id, reaction.emoji, true),
-            );
+          : el("button", label, "reaction mine");
+      if (chip.tagName === "BUTTON") {
+        chip.type = "button";
+        chip.dataset.emoji = reaction.emoji;
+      }
       chip.title = title;
       chip.setAttribute(
         "aria-label",
@@ -1194,7 +1501,7 @@ function buildMessageRow(row, conversation) {
     }
     node.append(reactions);
   }
-  node.append(...pendingReactionRows(message));
+  if (pendingReactions.size) node.append(...pendingReactionRows(message));
   const meta = [];
   let failed = false;
   if (message.read_only) meta.push("Previous pairing · read only");
@@ -1236,8 +1543,8 @@ function buildOutboxRow(row, conversation) {
     );
   if (count)
     bubbles.append(textBubble(`${count} attachment${count === 1 ? "" : "s"}`));
-  for (const bubble of bubbles.children)
-    bubble.title = new Date(item.created).toLocaleString();
+  if (item.created)
+    for (const bubble of bubbles.children) bubble.dataset.time = item.created;
   line.append(bubbles);
   node.append(line);
   const meta = el(
@@ -1266,11 +1573,30 @@ function buildOutboxRow(row, conversation) {
 
 const threadNodes = new Map();
 let threadNodesFor = "";
-let threadHeaderSignature, renderedLayout, renderedContext;
+let threadHeaderConversation,
+  threadHeaderSignature,
+  threadContextConversation,
+  threadContextReactions,
+  threadContextValue,
+  renderedLayout,
+  renderedContext;
 let preserveScroll = false;
 let threadSwitching = false;
 let fullHistory;
 let bulkRows = false;
+function rowSignature(row, conversation, pending) {
+  if (row.kind === "divider") return row.label;
+  if (row.kind === "message")
+    return `${row.first}:${row.last}:${pending.get(row.message.id) || ""}:${findHighlight(row.message)}:${quoteSignature(row.message.reply_to, conversation)}`;
+  return JSON.stringify([
+    row.item,
+    row.first,
+    row.last,
+    currentSessionEpoch,
+    providerState,
+    quoteSignature(row.item?.request?.reply_to, conversation),
+  ]);
+}
 function renderThread() {
   const bulk = bulkRows;
   bulkRows = false;
@@ -1281,62 +1607,91 @@ function renderThread() {
   document.body.classList.toggle("thread-open", !!conversation || composing);
   if ($("people-dialog").open) renderPeople();
   if (!conversation) return;
-  const headerSignature = JSON.stringify([
-    conversation.id,
-    conversation.name,
-    conversation.protocol,
-    conversation.read_only,
-    conversation.participants,
-  ]);
-  if (headerSignature !== threadHeaderSignature) {
-    fillAvatar($("thread-avatar"), conversation);
-    $("thread-title").textContent = displayName(conversation);
-    $("thread-info").textContent = `${
-      others(conversation)
-        .map((participant) => participant.address || participant.name)
-        .join(", ") || (conversation.protocol || "message").toUpperCase()
-    }${conversation.read_only ? " · Previous pairing · read only" : ""}`;
-    threadHeaderSignature = headerSignature;
+  if (conversation !== threadHeaderConversation) {
+    const headerSignature = JSON.stringify([
+      conversation.id,
+      conversation.name,
+      conversation.protocol,
+      conversation.read_only,
+      conversation.participants,
+    ]);
+    if (headerSignature !== threadHeaderSignature) {
+      fillAvatar($("thread-avatar"), conversation);
+      $("thread-title").textContent = displayName(conversation);
+      $("thread-info").textContent = `${
+        others(conversation)
+          .map((participant) => participant.address || participant.name)
+          .join(", ") || (conversation.protocol || "message").toUpperCase()
+      }${conversation.read_only ? " · Previous pairing · read only" : ""}`;
+      threadHeaderSignature = headerSignature;
+    }
+    threadHeaderConversation = conversation;
   }
   const entry = thread(selected);
-  const day = new Date().toDateString();
+  const now = new Date();
+  const day = now.toDateString();
+  const currentOutboxVersion = outboxVersionFor(selected);
   if (
     !entry.layout ||
-    entry.layout.outboxVersion !== outboxVersion ||
+    entry.layout.outboxVersion !== currentOutboxVersion ||
     entry.layout.day !== day
   ) {
-    const messages = [...entry.messages.values()];
+    const rows = layoutThread(
+      entry.messages.values(),
+      threadOutbox([...outbox.values()], selected),
+      { now },
+    );
+    const byKey = new Map();
+    const replyRefs = new Map();
+    for (const row of rows) {
+      byKey.set(row.key, row);
+      const replyTo =
+        row.kind === "message"
+          ? row.message.reply_to
+          : row.kind === "outbox"
+            ? row.item?.request?.reply_to
+            : "";
+      if (replyTo) addReplyRef(replyRefs, replyTo, row.key);
+    }
     entry.layout = {
       day,
-      outboxVersion,
-      messages,
-      rows: layoutThread(
-        messages,
-        threadOutbox([...outbox.values()], selected),
-      ),
+      outboxVersion: currentOutboxVersion,
+      rows,
+      byKey,
+      replyRefs,
     };
+    entry.dirtyKeys?.clear();
   }
   const { rows } = entry.layout;
-  const context = JSON.stringify([
-    conversation.read_only,
-    conversation.participants,
-    quickReactions(),
-  ]);
-  const pending = new Map();
-  for (const [key, item] of pendingReactions) {
-    const id = item.request.body.message_id;
-    pending.set(
-      id,
-      (pending.get(id) || "") + JSON.stringify([key, item.sending, item.error]),
-    );
+  const quick = quickReactions();
+  if (
+    conversation !== threadContextConversation ||
+    quick !== threadContextReactions
+  ) {
+    threadContextValue = JSON.stringify([
+      conversation.read_only,
+      conversation.participants,
+      quick,
+    ]);
+    threadContextConversation = conversation;
+    threadContextReactions = quick;
   }
-  const renderContext = JSON.stringify([
-    context,
-    [...pending],
-    currentSessionEpoch,
-    providerState,
-    finder.open && finder.query,
-  ]);
+  const context = threadContextValue;
+  const pending = new Map();
+  if (pendingReactions.size) {
+    for (const [key, item] of pendingReactions) {
+      if (item.conversationID !== selected) continue;
+      const id = item.request.body.message_id;
+      pending.set(
+        id,
+        (pending.get(id) || "") +
+          JSON.stringify([key, item.sending, item.error]),
+      );
+    }
+  }
+  const renderContext = `${context}|${
+    pending.size ? JSON.stringify([...pending]) : ""
+  }|${currentSessionEpoch}|${providerState}|${finder.open ? finder.query : ""}`;
   if (
     threadNodesFor === selected &&
     renderedLayout === entry.layout &&
@@ -1345,10 +1700,37 @@ function renderThread() {
     !entry.scrollToBottom &&
     !preserveScroll
   ) {
+    if (entry.dirtyKeys?.size) {
+      const container = $("messages");
+      const atBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight <
+        80;
+      for (const key of entry.dirtyKeys) {
+        const row = entry.layout.byKey.get(key);
+        const cached = threadNodes.get(key);
+        if (!row || !cached) continue;
+        const signature = rowSignature(row, conversation, pending);
+        const node =
+          row.kind === "message"
+            ? buildMessageRow(row, conversation)
+            : buildOutboxRow(row, conversation);
+        unobservePreviews(cached.node);
+        cached.node.replaceWith(node);
+        threadNodes.set(key, {
+          node,
+          signature,
+          context,
+          message: row.message,
+        });
+      }
+      entry.dirtyKeys.clear();
+      if (atBottom) container.scrollTop = container.scrollHeight;
+    }
     renderThreadStatus();
     renderFind();
     return;
   }
+  entry.dirtyKeys?.clear();
   const container = $("messages");
   const rowsNode = $("rows");
   // Messages for a newly selected conversation usually land a render after the
@@ -1365,35 +1747,28 @@ function renderThread() {
   // A message that takes over from its own outbox row is already on screen, so
   // it slots into that row's place instead of animating in as something new.
   const replacing = new Set();
-  for (const item of outbox.values())
-    if (item.message_id && threadNodes.has(`o:${item.id}`))
-      replacing.add(item.message_id);
-  const atBottom =
-    container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-  const previousHeight = container.scrollHeight;
+  if (outbox.size && threadNodes.size)
+    for (const item of outbox.values())
+      if (item.message_id && threadNodes.has(`o:${item.id}`))
+        replacing.add(item.message_id);
+  let atBottom = false;
+  let previousHeight = 0;
+  if (!entry.scrollToTop && (preserveScroll || !entry.scrollToBottom)) {
+    previousHeight = container.scrollHeight;
+    atBottom =
+      previousHeight - container.scrollTop - container.clientHeight < 80;
+  }
   const seen = new Set();
   const order = [];
   for (const row of rows) {
     seen.add(row.key);
-    const signature =
-      row.kind === "divider"
-        ? row.label
-        : row.kind === "message"
-          ? `${row.first}:${row.last}:${pending.get(row.message.id) || ""}:${context}:${findHighlight(row.message)}:${quoteSignature(row.message.reply_to, conversation)}`
-          : JSON.stringify([
-              row.item,
-              row.first,
-              row.last,
-              currentSessionEpoch,
-              providerState,
-              quoteSignature(row.item?.request?.reply_to, conversation),
-              context,
-            ]);
+    const signature = rowSignature(row, conversation, pending);
     let cached = threadNodes.get(row.key);
     const fresh = !cached;
     if (
       !cached ||
       cached.signature !== signature ||
+      (row.kind !== "divider" && cached.context !== context) ||
       (row.kind === "message" && cached.message !== row.message)
     ) {
       const node =
@@ -1406,7 +1781,7 @@ function renderThread() {
         unobservePreviews(cached.node);
         cached.node.replaceWith(node);
       }
-      cached = { node, signature, message: row.message };
+      cached = { node, signature, context, message: row.message };
       threadNodes.set(row.key, cached);
       if (
         fresh &&
@@ -1424,18 +1799,32 @@ function renderThread() {
       cached.node.remove();
       threadNodes.delete(key);
     }
-  let child = rowsNode.firstElementChild;
-  for (const node of order) {
-    if (child === node) {
-      child = child.nextElementSibling;
-      continue;
+  if (!rowsNode.firstElementChild) {
+    const fragment = document.createDocumentFragment();
+    for (const node of order) fragment.append(node);
+    rowsNode.append(fragment);
+  } else {
+    let child = rowsNode.firstElementChild;
+    let batch = null;
+    const flush = () => {
+      if (!batch) return;
+      rowsNode.insertBefore(batch, child);
+      batch = null;
+    };
+    for (const node of order) {
+      if (child === node) {
+        flush();
+        child = child.nextElementSibling;
+        continue;
+      }
+      (batch ??= document.createDocumentFragment()).append(node);
     }
-    rowsNode.insertBefore(node, child);
-  }
-  while (child) {
-    const next = child.nextElementSibling;
-    child.remove();
-    child = next;
+    flush();
+    while (child) {
+      const next = child.nextElementSibling;
+      child.remove();
+      child = next;
+    }
   }
   if (threadSwitching && rows.length) {
     threadSwitching = false;
@@ -1478,9 +1867,16 @@ function renderThreadStatus() {
   $("older").hidden = !entry.before && !fullHistory && !importState;
   $("load-older").hidden = !!fullHistory || !entry.before;
   $("older-progress").hidden = !fullHistory;
-  $("mark-read").disabled =
-    conversation.read_only ||
-    ![...entry.messages.values()].some((message) => !message.read_only);
+  let hasReadable = false;
+  if (!conversation.read_only) {
+    for (const message of entry.messages.values()) {
+      if (!message.read_only) {
+        hasReadable = true;
+        break;
+      }
+    }
+  }
+  $("mark-read").disabled = conversation.read_only || !hasReadable;
   $("import-conversation").disabled = conversation.read_only || importing > 0;
   $("load-full-history").disabled = !!fullHistory;
 }
@@ -1513,8 +1909,12 @@ function skeletonThread() {
 // look like the whole conversation.
 function renderImportStatus(conversation) {
   const id = `messages:${conversation.id}`;
-  const state = importStatus(historyJobs.get(id), {
-    ahead: Math.max(queuePosition([...historyJobs.values()], id), 0),
+  const job = historyJobs.get(id);
+  const state = importStatus(job, {
+    ahead:
+      job?.state === "queued"
+        ? Math.max(queuePosition(historyJobs.values(), id), 0)
+        : 0,
     connected: providerState === "connected",
   });
   const node = $("import-status");
@@ -1566,6 +1966,9 @@ function createPicker({ chips, input, list, onChange, excluded }) {
   let chosen = [];
   let active = -1;
   let locked = false;
+  let lastRenderKey = "";
+  let lastContacts;
+  let lastExcludedKey = "";
   const suggestions = () => {
     const query = $(input).value;
     const typed = typedRecipient(query);
@@ -1633,6 +2036,19 @@ function createPicker({ chips, input, list, onChange, excluded }) {
       return addresses;
     },
     render() {
+      const query = $(input).value;
+      const excludedItems = excluded?.() || [];
+      const excludedKey = excludedItems.map(contactKey).join("\0");
+      const renderKey = `${locked}|${active}|${query}|${chosen.map(contactKey).join("\0")}`;
+      if (
+        renderKey === lastRenderKey &&
+        contactBook.contacts === lastContacts &&
+        excludedKey === lastExcludedKey
+      )
+        return;
+      lastRenderKey = renderKey;
+      lastContacts = contactBook.contacts;
+      lastExcludedKey = excludedKey;
       const chipsNode = $(chips);
       chipsNode.replaceChildren();
       for (const contact of chosen) {
@@ -1674,8 +2090,8 @@ function createPicker({ chips, input, list, onChange, excluded }) {
       onChange?.();
     },
     onKeyDown(event) {
-      const options = suggestions();
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const options = suggestions();
         if (!options.length) return;
         event.preventDefault();
         active += event.key === "ArrowDown" ? 1 : -1;
@@ -1685,6 +2101,7 @@ function createPicker({ chips, input, list, onChange, excluded }) {
         return;
       }
       if (event.key === "Enter") {
+        const options = suggestions();
         if (active >= 0 && options[active]) {
           event.preventDefault();
           choose(options[active]);
@@ -1703,7 +2120,9 @@ function createPicker({ chips, input, list, onChange, excluded }) {
         }
         return;
       }
-      if (event.key === "Escape" && options.length) {
+      if (event.key === "Escape") {
+        const options = suggestions();
+        if (!options.length) return;
         event.stopPropagation();
         active = -1;
         $(input).value = "";
@@ -1747,13 +2166,18 @@ function renderNewChat() {
   composePicker.render();
 }
 
+let renderedAttachmentsKey = "";
 function renderSelectedAttachments() {
   const files = pendingSends.get(selected)?.files || selectedFiles;
+  const disabled = $("attachments").disabled;
+  const key = `${selected}|${disabled}|${files.map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")}`;
+  if (key === renderedAttachmentsKey) return;
+  renderedAttachmentsKey = key;
   const chips = $("selected-attachments");
   chips.replaceChildren();
   for (const [index, file] of files.entries()) {
     const chip = el("span", `${file.name} (${formatSize(file.size)})`, "chip");
-    if (!$("attachments").disabled) {
+    if (!disabled) {
       const remove = button("", "chip-remove", () => {
         selectedFiles = selectedFiles.filter((_, i) => i !== index);
         draftFiles.set(selected, selectedFiles);
@@ -2448,6 +2872,7 @@ async function select(id) {
   autogrow();
   const entry = thread(id);
   entry.scrollToBottom = true;
+  syncTypingIndicator();
   invalidate("list", "thread", "compose");
   receiptAttempts.delete(id);
   try {
@@ -2464,6 +2889,7 @@ function deselect() {
   closeMentionSuggestions();
   selected = "";
   composing = false;
+  syncTypingIndicator();
   invalidate("list", "thread");
 }
 function maybeSelectCreatedConversation() {
@@ -2657,7 +3083,6 @@ function renderEmojiTabs() {
 }
 function renderEmojiGrid() {
   const query = $("emoji-search").value.trim();
-  const categories = emojiCategories();
   let entries;
   if (query) {
     entries = emojiCatalog.searchEmoji(query);
@@ -2665,6 +3090,7 @@ function renderEmojiGrid() {
       ? ""
       : `No emoji match “${query}”.`;
   } else {
+    const categories = emojiCategories();
     const category =
       categories.find((entry) => entry.name === emojiGroup) || categories[0];
     emojiGroup = category.name;
@@ -3055,20 +3481,35 @@ function clearPrivateUI() {
   draftFiles.clear();
   draftMentions.clear();
   conversations.clear();
+  dirtyConversations.clear();
   conversationOrder = undefined;
+  listStructureDirty = true;
+  renderedSelected = "";
+  listRenderedDay = "";
   outbox.clear();
+  outboxVersions.clear();
   historyJobs.clear();
   threads.clear();
   listNodes.clear();
   listRendered = false;
   threadNodes.clear();
   threadNodesFor = "";
-  threadHeaderSignature = renderedLayout = renderedContext = undefined;
+  threadHeaderConversation =
+    threadHeaderSignature =
+    threadContextConversation =
+    threadContextReactions =
+    threadContextValue =
+    renderedLayout =
+    renderedContext =
+      undefined;
+  renderedAttachmentsKey = "";
+  statusSignature = "";
   selected = "";
   composing = false;
   cursor = conversationCursor = outboxCursor = historyCursor = 0;
   typingUntil = 0;
   typingConversation = "";
+  syncTypingIndicator();
   status = {};
   waQRValue = "";
   if (waQRURL) URL.revokeObjectURL(waQRURL);
@@ -4215,13 +4656,21 @@ function renderFind() {
   finder.scroll = false;
   if (!finder.open) return;
   const entry = threads.get(selected);
-  finder.matches = finder.query
-    ? searchMatches(
-        finder.results,
-        entry ? [...entry.messages.values()] : [],
-        finder.query,
-      )
-    : [];
+  const matchesKey = `${selected}|${finder.query}|${entry?.layoutVersion || 0}`;
+  if (
+    finder.matchesKey !== matchesKey ||
+    finder.matchesResults !== finder.results
+  ) {
+    finder.matches = finder.query
+      ? searchMatches(
+          finder.results,
+          entry ? [...entry.messages.values()] : [],
+          finder.query,
+        )
+      : [];
+    finder.matchesKey = matchesKey;
+    finder.matchesResults = finder.results;
+  }
   const index = finder.matches.indexOf(finder.current);
   const total = `${finder.matches.length}${finder.truncated ? "+" : ""}`;
   $("find-count").textContent = !finder.query
@@ -4343,9 +4792,12 @@ $("mark-read").onclick = async () => {
   }
 };
 let typingShown = false;
-setInterval(() => {
-  const wanted =
-    !!selected && typingUntil > Date.now() && typingConversation === selected;
+let typingHideTimer;
+function syncTypingIndicator() {
+  clearTimeout(typingHideTimer);
+  typingHideTimer = undefined;
+  const remaining = typingUntil - Date.now();
+  const wanted = !!selected && remaining > 0 && typingConversation === selected;
   if (wanted !== typingShown) {
     typingShown = wanted;
     $("typing").hidden = !wanted;
@@ -4358,7 +4810,8 @@ setInterval(() => {
         container.scrollTop = container.scrollHeight;
     }
   }
-}, 500);
+  if (wanted) typingHideTimer = setTimeout(syncTypingIndicator, remaining + 20);
+}
 setInterval(() => void pollStatus(), 10000);
 
 // The service worker backs the installed app: an offline shell and, once a

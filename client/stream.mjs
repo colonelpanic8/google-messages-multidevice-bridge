@@ -2,12 +2,17 @@
 export function createParser(onEvent) {
   let pending = "";
   return (chunk) => {
-    pending += chunk;
-    pending = pending.replace(/\r\n/g, "\n");
+    if (!chunk) return;
+    if (chunk.includes("\r") || pending.endsWith("\r")) {
+      pending = (pending + chunk).replace(/\r\n/g, "\n");
+    } else {
+      pending += chunk;
+    }
+    let offset = 0;
     let end;
-    while ((end = pending.indexOf("\n\n")) >= 0) {
-      const frame = pending.slice(0, end);
-      pending = pending.slice(end + 2);
+    while ((end = pending.indexOf("\n\n", offset)) >= 0) {
+      const frame = pending.slice(offset, end);
+      offset = end + 2;
       const data = [];
       for (const line of frame.split("\n")) {
         if (line.startsWith("data:"))
@@ -15,6 +20,7 @@ export function createParser(onEvent) {
       }
       if (data.length) onEvent(JSON.parse(data.join("\n")));
     }
+    if (offset) pending = pending.slice(offset);
     if (pending.length > 2 ** 20) throw new Error("Stream frame too large");
   };
 }

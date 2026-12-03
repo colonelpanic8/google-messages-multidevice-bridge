@@ -1,34 +1,73 @@
 // Presentation helpers with no DOM access so the thread layout, list labels,
 // and time formatting can be unit tested.
 
+const EMPTY_ARRAY = Object.freeze([]);
+const EMPTY_SET = new Set();
+const EMPTY_MAP = new Map();
+const EMPTY_PARTICIPANT_INFO = {
+  selfIDs: EMPTY_SET,
+  others: EMPTY_ARRAY,
+  byID: EMPTY_MAP,
+  otherNames: "",
+};
+const participantCache = new WeakMap();
+
+function participantInfo(conversation) {
+  const participants = conversation?.participants;
+  if (!participants?.length) return EMPTY_PARTICIPANT_INFO;
+  let info = participantCache.get(participants);
+  if (info) return info;
+  const selfAddresses = new Set();
+  for (const participant of participants)
+    if (participant.is_me && participant.address)
+      selfAddresses.add(participant.address);
+  const selfIDs = new Set();
+  const seen = new Set();
+  const othersList = [];
+  const byID = new Map();
+  for (const participant of participants) {
+    if (participant.id !== undefined) byID.set(participant.id, participant);
+    const isSelf =
+      participant.is_me ||
+      (participant.address && selfAddresses.has(participant.address));
+    if (isSelf) {
+      selfIDs.add(participant.id);
+      continue;
+    }
+    const key = participant.address || participant.name || participant.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    othersList.push(participant);
+  }
+  info = {
+    selfIDs,
+    others: othersList,
+    byID,
+    otherNames: othersList
+      .map(
+        (participant) =>
+          participant.name || participant.address || participant.id,
+      )
+      .join(", "),
+  };
+  participantCache.set(participants, info);
+  return info;
+}
+
+export function participantByID(conversation, id) {
+  return participantInfo(conversation).byID.get(id);
+}
+
 // Google repeats a participant record per SIM or per self-chat leg, and the
 // extra copies of the owner's own number are not flagged as self.
 export function others(conversation) {
-  const participants = conversation.participants || [];
-  const self = new Set(
-    participants
-      .filter((participant) => participant.is_me && participant.address)
-      .map((participant) => participant.address),
-  );
-  const seen = new Set();
-  return participants.filter((participant) => {
-    const key = participant.address || participant.name || participant.id;
-    if (participant.is_me || self.has(participant.address) || seen.has(key))
-      return false;
-    seen.add(key);
-    return true;
-  });
+  return participantInfo(conversation).others;
 }
 
 export function displayName(conversation) {
   return (
     conversation.name ||
-    others(conversation)
-      .map(
-        (participant) =>
-          participant.name || participant.address || participant.id,
-      )
-      .join(", ") ||
+    participantInfo(conversation).otherNames ||
     conversation.id
   );
 }
@@ -89,10 +128,10 @@ const sameDay = (a, b) =>
   a.getMonth() === b.getMonth() &&
   a.getDate() === b.getDate();
 
-const dayDistance = (date, now) => {
-  const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  return Math.round((start(now) - start(date)) / 86400000);
-};
+const dayDistance = (date, now) =>
+  (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) -
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) /
+  86400000;
 
 const clockFormat = new Intl.DateTimeFormat([], {
   hour: "numeric",
@@ -115,10 +154,12 @@ const fullDateFormat = new Intl.DateTimeFormat([], {
   day: "numeric",
 });
 
+const clockCache = new Array(1440);
+
 export function clockTime(date) {
-  return Number.isNaN(date.getTime())
-    ? "Invalid Date"
-    : clockFormat.format(date);
+  if (Number.isNaN(date.getTime())) return "Invalid Date";
+  const minute = date.getHours() * 60 + date.getMinutes();
+  return (clockCache[minute] ??= clockFormat.format(date));
 }
 
 // Conversation list stamp: time today, weekday this week, otherwise a date.
@@ -219,8 +260,14 @@ export function outboxAttachmentCount(item) {
 
 // Timestamps drop trailing fractional zeros (".85Z" vs ".852Z"), so they only
 // order correctly once parsed.
-const instant = (value) => new Date(value || 0).getTime() || 0;
+const instant = (value) =>
+  typeof value === "string"
+    ? Date.parse(value) || 0
+    : value
+      ? new Date(value).getTime() || 0
+      : 0;
 const messageTime = (m) => instant(m.time);
+const compareStrings = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 // One line standing in for the message a reply quotes. The target may not be
 // loaded, or may never have been stored at all.
@@ -248,9 +295,7 @@ export function quoteSnippet(message) {
 export function quoteAuthor(message, conversation) {
   if (!message) return "";
   if (message.direction === "outgoing") return "You";
-  const sender = conversation?.participants?.find(
-    (participant) => participant.id === message.sender_id,
-  );
+  const sender = participantByID(conversation, message.sender_id);
   return (
     sender?.name ||
     sender?.address ||
@@ -259,16 +304,40 @@ export function quoteAuthor(message, conversation) {
 }
 
 export function sortMessages(messages) {
-  return [...messages].sort(
-    (a, b) =>
-      messageTime(a) - messageTime(b) ||
-      (a.time || "").localeCompare(b.time || "") ||
-      a.id.localeCompare(b.id),
-  );
+  return [...messages]
+    .map((message) => ({
+      message,
+      time: messageTime(message),
+      raw: message.time || "",
+    }))
+    .sort(
+      (a, b) =>
+        a.time - b.time ||
+        compareStrings(a.raw, b.raw) ||
+        compareStrings(a.message.id, b.message.id),
+    )
+    .map((entry) => entry.message);
 }
 
 export function newestMessage(messages) {
-  return sortMessages(messages).at(-1);
+  let newest;
+  let newestTime = -Infinity;
+  let newestRaw = "";
+  for (const message of messages) {
+    const time = messageTime(message);
+    const raw = message.time || "";
+    if (
+      !newest ||
+      time > newestTime ||
+      (time === newestTime &&
+        (raw > newestRaw || (raw === newestRaw && message.id > newest.id)))
+    ) {
+      newest = message;
+      newestTime = time;
+      newestRaw = raw;
+    }
+  }
+  return newest;
 }
 
 export function newerFirst(a, b) {
@@ -276,9 +345,54 @@ export function newerFirst(a, b) {
 }
 
 export function sortConversations(conversations) {
-  return [...conversations].sort(
-    (a, b) => newerFirst(a, b) || b.id.localeCompare(a.id),
+  const decorated = [];
+  for (const conversation of conversations)
+    decorated.push({ conversation, time: instant(conversation.updated) });
+  decorated.sort(
+    (a, b) =>
+      b.time - a.time || compareStrings(b.conversation.id, a.conversation.id),
   );
+  return decorated.map((entry) => entry.conversation);
+}
+
+export function upsertConversationOrder(order, conversation) {
+  const time = instant(conversation.updated);
+  const id = conversation.id;
+  const next = order.filter((item) => item.id !== id);
+  let low = 0,
+    high = next.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const item = next[mid];
+    const diff = instant(item.updated) - time || compareStrings(item.id, id);
+    if (diff > 0) low = mid + 1;
+    else high = mid;
+  }
+  next.splice(low, 0, conversation);
+  return next;
+}
+
+// Binary search over vertically ordered rows to find the indices intersecting
+// [viewTop, viewBottom]. Avoids measuring off-screen rows in a long list.
+export function visibleIndexRange(length, boundsAt, viewTop, viewBottom) {
+  if (!length) return [0, -1];
+  let low = 0,
+    high = length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const { top, height } = boundsAt(mid);
+    if (top + height <= viewTop) low = mid + 1;
+    else high = mid;
+  }
+  const start = low;
+  low = start;
+  high = length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (boundsAt(mid).top < viewBottom) low = mid + 1;
+    else high = mid;
+  }
+  return [start, low - 1];
 }
 
 // Rows worth sliding after a reorder: the ones that moved and are on screen at
@@ -297,14 +411,34 @@ export function slidingRows(rows, view) {
   return moves;
 }
 
+const searchCache = new WeakMap();
+function conversationSearch(conversation) {
+  let cached = searchCache.get(conversation);
+  if (
+    cached &&
+    cached.name === conversation.name &&
+    cached.participants === conversation.participants
+  )
+    return cached;
+  cached = {
+    name: conversation.name,
+    participants: conversation.participants,
+    nameLower: displayName(conversation).toLowerCase(),
+    addressesLower: others(conversation)
+      .map((participant) => (participant.address || "").toLowerCase())
+      .filter(Boolean),
+  };
+  searchCache.set(conversation, cached);
+  return cached;
+}
+
 export function filterConversations(conversations, query) {
   const needle = (query || "").trim().toLowerCase();
   if (!needle) return conversations;
   return conversations.filter((conversation) => {
-    if (displayName(conversation).toLowerCase().includes(needle)) return true;
-    return others(conversation).some((participant) =>
-      (participant.address || "").toLowerCase().includes(needle),
-    );
+    const entry = conversationSearch(conversation);
+    if (entry.nameLower.includes(needle)) return true;
+    return entry.addressesLower.some((address) => address.includes(needle));
   });
 }
 
@@ -329,8 +463,9 @@ const GROUP_GAP = 10 * 60 * 1000;
 // grouping flags for bubble shapes and sender labels.
 export function layoutThread(messages, outbox, options = {}) {
   const now = options.now || new Date();
-  const items = [
-    ...messages.map((message) => ({
+  const items = [];
+  for (const message of messages)
+    items.push({
       kind: "message",
       key: `m:${message.id}`,
       time: messageTime(message),
@@ -342,32 +477,52 @@ export function layoutThread(messages, outbox, options = {}) {
             : `p:${message.sender_id || ""}`,
       direction: message.direction,
       message,
-    })),
-    ...outbox.map((item) => ({
+    });
+  for (const item of outbox)
+    items.push({
       kind: "outbox",
       key: `o:${item.id}`,
-      time: new Date(item.created || 0).getTime() || 0,
+      time: instant(item.created),
       sender: "me",
       direction: "outgoing",
       item,
-    })),
-  ].sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
+    });
+  items.sort((a, b) => a.time - b.time || compareStrings(a.key, b.key));
   const rows = [];
+  const dayLabels = new Map();
   let previous;
+  let prevYear = -1,
+    prevMonth = -1,
+    prevDay = -1;
   for (const item of items) {
     const date = new Date(item.time);
+    const year = date.getFullYear(),
+      month = date.getMonth(),
+      day = date.getDate();
     if (
       !previous ||
       item.time - previous.time > GROUP_GAP ||
-      !sameDay(date, new Date(previous.time))
-    )
+      year !== prevYear ||
+      month !== prevMonth ||
+      day !== prevDay
+    ) {
+      const dayKey = Number.isNaN(year) ? -1 : year * 512 + month * 32 + day;
+      let dayText = dayLabels.get(dayKey);
+      if (dayText === undefined) {
+        dayText = dayLabel(date, now);
+        dayLabels.set(dayKey, dayText);
+      }
       rows.push({
         kind: "divider",
         key: `d:${item.key}`,
-        label: dividerLabel(date, now),
+        label: `${dayText} • ${clockTime(date)}`,
       });
+    }
     rows.push(item);
     previous = item;
+    prevYear = year;
+    prevMonth = month;
+    prevDay = day;
   }
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -383,26 +538,13 @@ export function layoutThread(messages, outbox, options = {}) {
 }
 
 const URL_PATTERN = /\b(?:https?:\/\/|www\.)[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi;
+export const URL_HINT = /https?:\/\/|www\./i;
 const WORD_CHAR = /[\p{L}\p{N}_]/u;
 
 // Google repeats the owner across SIM legs, so every self participant id counts
 // as "you" when attributing a reaction or highlighting a mention.
 function selfParticipantIDs(conversation) {
-  const participants = conversation?.participants || [];
-  const addresses = new Set(
-    participants
-      .filter((participant) => participant.is_me && participant.address)
-      .map((participant) => participant.address),
-  );
-  return new Set(
-    participants
-      .filter(
-        (participant) =>
-          participant.is_me ||
-          (participant.address && addresses.has(participant.address)),
-      )
-      .map((participant) => participant.id),
-  );
+  return participantInfo(conversation).selfIDs;
 }
 
 export function mentionLabel(participant) {
@@ -507,13 +649,12 @@ function mentionPatterns(
   mentions = [],
   { includeSelf = true } = {},
 ) {
-  const self = selfParticipantIDs(conversation);
-  const byID = new Map(
-    (conversation?.participants || []).map((participant) => [
-      participant.id,
-      participant,
-    ]),
-  );
+  const info = participantInfo(conversation);
+  const cacheKey = includeSelf ? "patternsAll" : "patternsOthers";
+  if (!mentions?.length && info !== EMPTY_PARTICIPANT_INFO && info[cacheKey])
+    return info[cacheKey];
+  const self = info.selfIDs;
+  const byID = info.byID;
   const entries = [];
   const addEntry = (token, participantID, display, isMe) => {
     const clean = String(token || "").trim();
@@ -553,7 +694,7 @@ function mentionPatterns(
 
   const participants = includeSelf
     ? conversation?.participants || []
-    : others(conversation || {});
+    : info.others;
   for (const participant of participants) {
     if (!participant?.id) continue;
     const display = mentionLabel(participant);
@@ -563,7 +704,7 @@ function mentionPatterns(
   }
 
   const seen = new Set();
-  return entries
+  const result = entries
     .filter((entry) => {
       const key = `${entry.tokenLower}\0${entry.participant_id}`;
       if (seen.has(key)) return false;
@@ -571,6 +712,9 @@ function mentionPatterns(
       return true;
     })
     .sort((a, b) => b.token.length - a.token.length);
+  if (!mentions?.length && info !== EMPTY_PARTICIPANT_INFO)
+    info[cacheKey] = result;
+  return result;
 }
 
 function findNextMention(text, fromIndex, patterns) {
@@ -647,10 +791,17 @@ function segmentMentions(text, patterns) {
 
 export function linkify(text, options = {}) {
   const source = String(text || "");
+  if (!source) return [];
+  const hasAt = source.includes("@");
   const patterns =
-    options?.mentions?.length || options?.conversation
+    hasAt && (options?.mentions?.length || options?.conversation)
       ? mentionPatterns(options.conversation, options.mentions)
-      : [];
+      : EMPTY_ARRAY;
+  if (!URL_HINT.test(source)) {
+    return patterns.length
+      ? segmentMentions(source, patterns)
+      : [{ text: source }];
+  }
   const pushText = (segments, chunk) => {
     if (!chunk) return;
     if (!patterns.length) {
@@ -767,13 +918,7 @@ export function reactedByMe(reaction, conversation) {
 
 // Names behind a reaction chip, with the owner first and labelled "You".
 export function reactionNames(reaction, conversation) {
-  const self = selfParticipantIDs(conversation);
-  const byID = new Map(
-    (conversation?.participants || []).map((participant) => [
-      participant.id,
-      participant,
-    ]),
-  );
+  const { selfIDs: self, byID } = participantInfo(conversation);
   const names = [];
   let mine = false;
   for (const id of reaction?.participants || []) {
@@ -804,10 +949,29 @@ export function reactionTitle(reaction, conversation) {
 // The worker takes eligible queued jobs oldest-updated first, so a job's place
 // in that order is how many other imports run before this one.
 export function queuePosition(jobs, id) {
-  return [...jobs]
-    .filter((job) => job.state === "queued")
-    .sort((a, b) => newerFirst(b, a))
-    .findIndex((job) => job.id === id);
+  let targetIndex = -1;
+  let targetTime = 0;
+  let index = 0;
+  for (const job of jobs) {
+    if (job.state === "queued" && job.id === id) {
+      targetIndex = index;
+      targetTime = instant(job.updated);
+      break;
+    }
+    index++;
+  }
+  if (targetIndex < 0) return -1;
+  let ahead = 0;
+  index = 0;
+  for (const job of jobs) {
+    if (job.state === "queued") {
+      const time = instant(job.updated);
+      if (time < targetTime || (time === targetTime && index < targetIndex))
+        ahead++;
+    }
+    index++;
+  }
+  return ahead;
 }
 
 // What to say above the oldest stored message. A thread whose import has not
@@ -884,6 +1048,29 @@ export function typedRecipient(value) {
   return { id: "", name: "", address: text, formatted: text };
 }
 
+const contactSearchCache = new WeakMap();
+function contactIndex(contact) {
+  let cached = contactSearchCache.get(contact);
+  if (
+    cached &&
+    cached.name === contact.name &&
+    cached.address === contact.address &&
+    cached.formatted === contact.formatted
+  )
+    return cached;
+  const nameLower = (contact.name || "").toLowerCase();
+  cached = {
+    name: contact.name,
+    address: contact.address,
+    formatted: contact.formatted,
+    nameLower,
+    words: nameLower.split(/\s+/),
+    numbers: [digitsOf(contact.address), digitsOf(contact.formatted)],
+  };
+  contactSearchCache.set(contact, cached);
+  return cached;
+}
+
 // Contacts to offer for what has been typed so far. An empty query offers the
 // address book as the bridge ordered it, which puts frequent contacts first.
 export function matchContacts(
@@ -891,29 +1078,39 @@ export function matchContacts(
   query,
   { exclude = [], limit = 8 } = {},
 ) {
-  const taken = new Set(exclude.map(contactKey));
-  const available = (contacts || []).filter(
-    (contact) => contact.address && !taken.has(contactKey(contact)),
-  );
+  const taken = exclude.length ? new Set(exclude.map(contactKey)) : EMPTY_SET;
   const needle = (query || "").trim().toLowerCase();
-  if (!needle) return available.slice(0, limit);
+  if (!needle) {
+    const result = [];
+    for (const contact of contacts || []) {
+      if (!contact.address || taken.has(contactKey(contact))) continue;
+      result.push(contact);
+      if (result.length >= limit) break;
+    }
+    return result;
+  }
   const terms = needle.split(/\s+/);
   const needleDigits = /^[+\d().\s-]+$/.test(needle) ? digitsOf(needle) : "";
   const ranked = [];
-  for (const contact of available) {
-    const name = (contact.name || "").toLowerCase();
-    const words = name.split(/\s+/);
-    const numbers = needleDigits
-      ? [contact.address, contact.formatted].map(digitsOf)
-      : [];
+  for (const contact of contacts || []) {
+    if (!contact.address || taken.has(contactKey(contact))) continue;
+    const entry = contactIndex(contact);
+    const { nameLower: name, words, numbers } = entry;
     let rank = -1;
     if (name.startsWith(needle)) rank = 0;
     else if (terms.every((term) => words.some((word) => word.startsWith(term))))
       rank = 1;
-    else if (numbers.some((number) => number.startsWith(needleDigits)))
+    else if (
+      needleDigits &&
+      numbers.some((number) => number.startsWith(needleDigits))
+    )
       rank = 2;
     else if (name.includes(needle)) rank = 3;
-    else if (numbers.some((number) => number.includes(needleDigits))) rank = 4;
+    else if (
+      needleDigits &&
+      numbers.some((number) => number.includes(needleDigits))
+    )
+      rank = 4;
     if (rank >= 0) ranked.push({ rank, contact });
   }
   return ranked

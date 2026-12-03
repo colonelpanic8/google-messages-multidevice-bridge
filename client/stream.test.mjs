@@ -33,6 +33,18 @@ test("unfinished frames are never applied", () => {
   parse("\n");
   assert.deepEqual(events, [{ id: 2 }]);
 });
+test("SSE parser handles a multi-event burst in one chunk", () => {
+  const events = [],
+    parse = createParser((e) => events.push(e));
+  const burst = Array.from(
+    { length: 50 },
+    (_, i) => `data: {"id":${i + 1}}\n\n`,
+  ).join("");
+  parse(burst);
+  assert.equal(events.length, 50);
+  assert.equal(events[0].id, 1);
+  assert.equal(events[49].id, 50);
+});
 
 function messageCache() {
   return {

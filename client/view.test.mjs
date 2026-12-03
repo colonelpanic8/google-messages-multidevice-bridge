@@ -23,6 +23,7 @@ import {
   matchMentions,
   mentionQuery,
   newestMessage,
+  participantByID,
   participantList,
   previewLine,
   queuePosition,
@@ -38,6 +39,8 @@ import {
   sortConversations,
   threadOutbox,
   sendRetryDelay,
+  upsertConversationOrder,
+  visibleIndexRange,
 } from "./view.mjs";
 
 const at = (minutes) =>
@@ -676,6 +679,7 @@ test("timestamps with trimmed fractions order by instant, not text", () => {
     { id: "2", time: "2000-01-01T00:00:00.851Z" },
   ];
   assert.equal(newestMessage(messages).id, "3");
+  assert.equal(newestMessage([]), undefined);
   assert.deepEqual(
     sortConversations([
       { id: "a", updated: "2000-01-01T00:00:00.85Z" },
@@ -683,4 +687,51 @@ test("timestamps with trimmed fractions order by instant, not text", () => {
     ]).map((c) => c.id),
     ["b", "a"],
   );
+});
+
+test("incremental conversation order matches full sort", () => {
+  const initial = sortConversations([
+    { id: "a", updated: at(1) },
+    { id: "b", updated: at(3) },
+    { id: "c", updated: at(2) },
+  ]);
+  const movedTop = upsertConversationOrder(initial, {
+    id: "a",
+    updated: at(5),
+  });
+  assert.deepEqual(
+    movedTop.map((c) => c.id),
+    ["a", "b", "c"],
+  );
+  const addedTie = upsertConversationOrder(movedTop, {
+    id: "d",
+    updated: at(3),
+  });
+  assert.deepEqual(
+    addedTie.map((c) => c.id),
+    sortConversations(addedTie).map((c) => c.id),
+  );
+});
+
+test("visibleIndexRange finds only the rows intersecting the viewport", () => {
+  const bounds = (i) => ({ top: 100 + i * 68, height: 68 });
+  assert.deepEqual(visibleIndexRange(0, bounds, 100, 500), [0, -1]);
+  assert.deepEqual(visibleIndexRange(1000, bounds, 100, 500), [0, 5]);
+  assert.deepEqual(
+    visibleIndexRange(1000, bounds, 100 + 68 * 50, 100 + 68 * 55),
+    [50, 54],
+  );
+  assert.deepEqual(visibleIndexRange(10, bounds, 900, 1200), [10, 9]);
+});
+
+test("participantByID looks up participants without linear scans", () => {
+  const conversation = {
+    participants: [
+      { id: "p1", name: "Ada" },
+      { id: "p2", name: "Grace" },
+    ],
+  };
+  assert.equal(participantByID(conversation, "p2")?.name, "Grace");
+  assert.equal(participantByID(conversation, "missing"), undefined);
+  assert.equal(participantByID({}, "p1"), undefined);
 });
