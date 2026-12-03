@@ -43,15 +43,16 @@ const tokenize = (query) =>
 
 // Lower is better: a whole-name hit beats a word start, which beats a keyword,
 // which beats an arbitrary substring.
-function tokenScore(entry, token) {
+function tokenScore(entry, matcher) {
+  const { token, spaced, padded, trailing } = matcher;
   const label = entry.label;
   if (label === token) return 0;
   if (label.startsWith(token)) return 1;
-  if (label.includes(` ${token}`)) return 2;
+  if (label.includes(spaced)) return 2;
   const terms = entry.terms;
-  if (terms === token || terms.startsWith(`${token} `)) return 3;
-  if (terms.includes(` ${token} `) || terms.endsWith(` ${token}`)) return 3;
-  if (terms.startsWith(token) || terms.includes(` ${token}`)) return 4;
+  if (terms === token || terms.startsWith(trailing)) return 3;
+  if (terms.includes(padded) || terms.endsWith(spaced)) return 3;
+  if (terms.startsWith(token) || terms.includes(spaced)) return 4;
   if (label.includes(token)) return 5;
   return terms.includes(token) ? 6 : -1;
 }
@@ -67,11 +68,17 @@ export function searchEmoji(query, limit = 120) {
     ...[...trimmed].map((char) => lookupEmoji(char)),
   ].filter(Boolean);
   if (!tokens.length) return [...new Set(pasted)].slice(0, limit);
+  const matchers = tokens.map((token) => ({
+    token,
+    spaced: ` ${token}`,
+    padded: ` ${token} `,
+    trailing: `${token} `,
+  }));
   const hits = [];
   for (const entry of EMOJI) {
     let score = 0;
-    for (const token of tokens) {
-      const value = tokenScore(entry, token);
+    for (const matcher of matchers) {
+      const value = tokenScore(entry, matcher);
       if (value < 0) {
         score = -1;
         break;

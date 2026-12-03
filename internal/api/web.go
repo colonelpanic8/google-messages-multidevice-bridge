@@ -138,7 +138,7 @@ func prepareAsset(entry asset, network string) (*assetBody, error) {
 	body := &assetBody{plain: data, etag: hex.EncodeToString(sum[:])}
 	if len(data) >= 1024 && (strings.HasPrefix(entry.contentType, "text/") || strings.Contains(entry.contentType, "json") || strings.Contains(entry.contentType, "svg")) {
 		var compressed bytes.Buffer
-		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
 		if err != nil {
 			return nil, err
 		}

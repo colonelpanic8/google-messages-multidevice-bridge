@@ -550,6 +550,8 @@ svg {
   transition:
     background-color var(--motion-short) var(--ease-standard),
     color var(--motion-short) var(--ease-standard);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 40px;
 }
 .conversation:hover {
   background: color-mix(in srgb, var(--on-surface) 6%, transparent);
@@ -808,12 +810,25 @@ svg {
   font-size: 12px;
   color: var(--on-surface-variant);
   padding: 16px 0 8px;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 16px;
 }
 .row {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   max-width: 72%;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 44px;
+}
+/* Keep the newest screenful and any active row unclipped so scrolling to the
+   bottom lands on the exact pixel and reaction menus never clip. */
+#rows > :nth-last-child(-n + 24),
+.row:hover,
+.row:focus-within,
+.row.react-open,
+.row.find-current {
+  content-visibility: visible;
 }
 .row.outgoing {
   align-self: flex-end;
