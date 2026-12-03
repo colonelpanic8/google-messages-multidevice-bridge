@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -89,6 +90,15 @@ func Open(path string, key []byte) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Backup writes a consistent copy of the live database to w. Records stay
+// encrypted, so restoring it needs the same storage key.
+func (s *Store) Backup(w io.Writer) error {
+	return s.db.View(func(tx *bolt.Tx) error {
+		_, err := tx.WriteTo(w)
+		return err
+	})
+}
 
 func (s *Store) encrypt(data []byte, context string) []byte {
 	nonce := make([]byte, s.cipher.NonceSize())

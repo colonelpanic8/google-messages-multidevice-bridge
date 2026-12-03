@@ -329,8 +329,39 @@ database before restarting rather than repeatedly cycling it.
 
 ## Backups and restore
 
-There is no application hot-backup command. Do not copy the bbolt file while the
-service is running. Take an offline-consistent backup:
+Do not copy the bbolt file while the service is running. Either let the bridge take
+scheduled snapshots or take an offline backup.
+
+### Scheduled snapshots
+
+`serve --backup-dir DIR` writes a consistent snapshot of the live database from a
+read transaction, without stopping the service. Each one is named
+`bridge-YYYYMMDDTHHMMSSZ.db`, mode 0600, and is written to a temporary file before
+being renamed into place, so a finished name is never a partial copy. The bridge takes
+one at startup when the newest snapshot is at least `--backup-interval` old (default
+`24h`), then once per interval, and deletes all but the newest `--backup-keep`
+(default 7). Failures are logged and retried within the hour.
+
+With Home Manager or NixOS:
+
+```nix
+services.google-messages-multidevice-bridge.backup = {
+  enable = true;
+  # directory defaults to a backups directory beside the database
+  interval = "24h";
+  keep = 7;
+};
+```
+
+Snapshots sit on the same disk as the database, so copy the directory elsewhere, for
+example with a timer that runs `rsync` against it. Copying is safe at any time,
+since a snapshot is not modified after its rename. Snapshots are encrypted like the
+database and can be restored only with the same storage key. Instances need distinct
+backup directories, because each one prunes its directory.
+
+### Offline backup
+
+Take an offline-consistent backup:
 
 1. Stop the only process using the database.
 2. Copy the database to a new protected destination and retain mode 0600.

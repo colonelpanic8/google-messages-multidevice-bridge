@@ -66,6 +66,8 @@ let
           package = bridgePackage;
           storageKeyFile = "/run/agenix/storage-key";
           apiTokenFile = "/run/agenix/api-token";
+          backup.enable = true;
+          backup.keep = 3;
         };
       }
     ];
@@ -171,6 +173,7 @@ let
               listen = "127.0.0.1:8788";
               storageKeyFile = "/run/secrets/wa-storage";
               apiTokenFile = "/run/secrets/wa-token";
+              backup.enable = true;
             };
           };
         }
@@ -188,6 +191,10 @@ assert service.UMask == "0077";
 assert lib.hasInfix ''"--storage-key-file" "/run/agenix/storage-key"'' fileSecretsService.ExecStart;
 assert lib.hasInfix ''"--api-token-file" "/run/agenix/api-token"'' fileSecretsService.ExecStart;
 assert !(lib.hasInfix "pass-entry" fileSecretsService.ExecStart);
+assert lib.hasInfix
+  ''"--backup-dir" "/test/data/google-messages-multidevice-bridge/backups" "--backup-interval" "24h" "--backup-keep" "3"''
+  fileSecretsService.ExecStart;
+assert !(lib.hasInfix "--backup-dir" service.ExecStart);
 assert builtins.all (a: a.assertion) fileSecrets.config.assertions;
 # Two sources for one secret is ambiguous, so the module refuses it.
 assert !(builtins.all (a: a.assertion) bothSecretSources.config.assertions);
@@ -226,6 +233,10 @@ assert
     "storage-key:/run/secrets/wa-storage"
     "api-token:/run/secrets/wa-token"
   ];
+# A backup directory inside the state directory stays writable under ProtectSystem.
+assert
+  nixosEvaluated.config.systemd.services.google-messages-multidevice-bridge-whatsapp.serviceConfig.ReadWritePaths
+  == [ "-/var/lib/google-messages-multidevice-bridge-whatsapp/backups" ];
 assert lib.hasInfix "google-messages-multidevice-bridge-whatsapp.service/storage-key"
   nixosEvaluated.config.systemd.services.google-messages-multidevice-bridge-whatsapp.serviceConfig.ExecStart;
 pkgs.runCommand "bridge-home-manager-module-check" { } ''touch "$out"''

@@ -88,6 +88,16 @@ in
             == builtins.length (builtins.attrValues instances);
           message = "Bridge instances must use distinct listen addresses.";
         }
+        {
+          assertion =
+            let
+              dirs = map (import ./backup-dir.nix) (
+                builtins.filter (i: i.backup.enable) (builtins.attrValues instances)
+              );
+            in
+            builtins.length (lib.unique dirs) == builtins.length dirs;
+          message = "Bridge instances must use distinct backup directories.";
+        }
       ]
       ++ lib.concatMap (instance: [
         {
@@ -131,6 +141,7 @@ in
               ];
             DynamicUser = true;
             StateDirectory = unitName name;
+            ReadWritePaths = lib.optional instance.backup.enable "-${import ./backup-dir.nix instance}";
             UMask = "0077";
             Restart = "on-failure";
             RestartSec = 10;
