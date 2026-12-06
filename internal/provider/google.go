@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"regexp"
 	"strings"
 	"sync"
@@ -60,7 +59,9 @@ type contextMediaDownloader interface {
 type Google struct {
 	Client googleClient
 	// Stored reads a private record written from a snapshot.
-	Stored    func(string) ([]byte, error)
+	Stored func(string) ([]byte, error)
+	// Skipped is told about list records that cannot be stored.
+	Skipped   func(error)
 	listMu    sync.Mutex
 	mediaSlot chan struct{}
 	mediaOnce sync.Once
@@ -236,12 +237,14 @@ func decodeCursor(data []byte, scope, key string) (*gmproto.Cursor, error) {
 	return &cursor, nil
 }
 
-func snapshotsOf[T proto.Message](messages []T) ([]Snapshot, error) {
+func snapshotsOf[T proto.Message](messages []T, skipped func(error)) ([]Snapshot, error) {
 	out := make([]Snapshot, 0, len(messages))
 	for _, message := range messages {
 		s, err := SnapshotOf(message)
 		if errors.Is(err, ErrNoEntityID) {
-			log.Printf("skipped provider record: %v", err)
+			if skipped != nil {
+				skipped(err)
+			}
 			continue
 		}
 		if err != nil {
@@ -261,7 +264,7 @@ func (g *Google) MessagePage(ctx context.Context, conversationID string, cursorD
 	if err != nil || res == nil {
 		return nil, nil, fmt.Errorf("%w: fetch messages: %v", ErrUnavailable, err)
 	}
-	out, err := snapshotsOf(res.GetMessages())
+	out, err := snapshotsOf(res.GetMessages(), g.Skipped)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -304,7 +307,7 @@ func (g *Google) ConversationPage(ctx context.Context, folder string, cursorData
 	if res.GetCursor() == nil && len(res.GetCursorBytes()) > 0 {
 		return nil, nil, ErrUnsupportedCursor
 	}
-	out, err := snapshotsOf(res.GetConversations())
+	out, err := snapshotsOf(res.GetConversations(), g.Skipped)
 	if err != nil {
 		return nil, nil, err
 	}

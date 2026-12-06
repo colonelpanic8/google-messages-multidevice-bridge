@@ -97,8 +97,9 @@ Events named `alert_<type>` are alerts the phone sent about itself, such as
 when the phone returned nothing new. `last_data_received` is when data from the
 provider (a live update, reconciliation, or history import) last changed stored
 history. It survives restarts, but its stored copy is written at most once a
-minute. `dropped_updates` counts provider updates since the bridge started that
-could not be stored because they carried no conversation or message ID, and
+minute. `dropped_updates` counts provider records since the bridge started, from live
+updates and from list or history responses, that could not be stored because
+they carried no conversation or message ID or were otherwise invalid, and
 `last_dropped_update` is when the latest arrived. A recent `last_sync` alongside
 a stale `last_data_received` or a growing `dropped_updates` means the bridge is
 connected but not ingesting.

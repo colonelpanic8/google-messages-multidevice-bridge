@@ -503,6 +503,10 @@ func (b *Bridge) apply(snap provider.Snapshot, watermark uint64) error {
 		b.dataReceived()
 		b.Hub.Notify()
 	}
+	if errors.Is(err, store.ErrInvalidEvent) {
+		b.droppedUpdate(err)
+		return nil
+	}
 	if err != nil {
 		b.storageFailure(err)
 		return fmt.Errorf("%w: %v", ErrStorage, err)
