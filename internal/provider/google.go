@@ -30,6 +30,10 @@ var ErrTooLarge = errors.New("attachment exceeds 20 MiB")
 var ErrInvalidCursor = errors.New("invalid provider cursor")
 var ErrInvalidFolder = errors.New("invalid conversation folder")
 
+// ErrNoEntityID marks a phone update without an entity ID. Such updates
+// cannot be stored and must be dropped, not treated as a storage failure.
+var ErrNoEntityID = errors.New("update has no entity id")
+
 type googleClient interface {
 	ListConversations(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
 	ListContacts(context.Context) (*gmproto.ListContactsResponse, error)
@@ -171,6 +175,9 @@ func SnapshotOf(msg proto.Message) (Snapshot, error) {
 	default:
 		return Snapshot{}, errors.New("unsupported snapshot")
 	}
+	if id == "" {
+		return Snapshot{}, fmt.Errorf("%w: %s", ErrNoEntityID, kind)
+	}
 	data, err := json.Marshal(value)
 	return Snapshot{Event: store.Event{Type: kind, EntityID: id, Time: time.Now().UTC(), Data: data}, Private: private}, err
 }
@@ -232,6 +239,9 @@ func snapshotsOf[T proto.Message](messages []T) ([]Snapshot, error) {
 	out := make([]Snapshot, 0, len(messages))
 	for _, message := range messages {
 		s, err := SnapshotOf(message)
+		if errors.Is(err, ErrNoEntityID) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

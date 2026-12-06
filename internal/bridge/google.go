@@ -24,6 +24,10 @@ type googleConnection struct{ client *libgm.Client }
 
 func (g *googleConnection) ingest(b *Bridge, msg proto.Message) error {
 	snapshot, err := provider.SnapshotOf(msg)
+	if errors.Is(err, provider.ErrNoEntityID) {
+		stdlog.Printf("%s dropped phone update: %v", b.Network(), err)
+		return nil
+	}
 	if err != nil {
 		b.fail(err)
 		return err
@@ -64,6 +68,10 @@ func (g *googleConnection) Handle(b *Bridge, event any) error {
 	case *libgm.WrappedMessage:
 		if e.IsOld {
 			snap, err := provider.SnapshotOf(e.Message)
+			if errors.Is(err, provider.ErrNoEntityID) {
+				stdlog.Printf("%s dropped phone update: %v", b.Network(), err)
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -88,6 +96,9 @@ func (g *googleConnection) Handle(b *Bridge, event any) error {
 		g.phoneAlert(b, e.GetAlertType())
 	case *gmproto.TypingData:
 		out, err := provider.SnapshotOf(e)
+		if errors.Is(err, provider.ErrNoEntityID) {
+			return nil
+		}
 		if err != nil {
 			b.fail(err)
 			return err
