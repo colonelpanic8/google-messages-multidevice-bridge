@@ -103,6 +103,7 @@ func (c *Client) decryptInternalMessage(data *gmproto.IncomingRPCMessage) (*Inco
 						Msg("Errored decrypted data event content")
 					return nil, fmt.Errorf("failed to decode decrypted data event: %w", err)
 				}
+				fillMissingIDs(msg.DecryptedMessage)
 			}
 		} else if msg.Message.EncryptedData2 != nil {
 			msg.DecryptedData, err = c.AuthData.requestCrypto().Decrypt(msg.Message.EncryptedData2)

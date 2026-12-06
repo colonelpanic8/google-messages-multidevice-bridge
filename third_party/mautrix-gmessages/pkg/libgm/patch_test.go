@@ -915,3 +915,30 @@ func TestGaiaPairingDoesNotProposeKeyDerivationVersion1(t *testing.T) {
 		}
 	}
 }
+
+func TestFillMissingIDsFromNestedFields(t *testing.T) {
+	group := &gmproto.SomeKindOfGroupID{ConversationID: "1081"}
+	list := &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{SomeKindOfGroupID: group}, {ConversationID: "7", SomeKindOfGroupID: group}}}
+	update := &gmproto.UpdateEvents{Event: &gmproto.UpdateEvents_MessageEvent{MessageEvent: &gmproto.MessageEvent{Data: []*gmproto.Message{{SomeKindOfGroupID: group, AnotherMessageID: &gmproto.AnotherMessageID{MessageID: "147648"}}}}}}
+	for _, msg := range []proto.Message{list, update} {
+		data, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proto.Reset(msg)
+		if err = proto.Unmarshal(data, msg); err != nil {
+			t.Fatal(err)
+		}
+		fillMissingIDs(msg)
+	}
+	if got := list.GetConversations()[0].GetConversationID(); got != "1081" {
+		t.Fatalf("conversation id %q", got)
+	}
+	if got := list.GetConversations()[1].GetConversationID(); got != "7" {
+		t.Fatalf("existing conversation id overwritten: %q", got)
+	}
+	m := update.GetMessageEvent().GetData()[0]
+	if m.GetMessageID() != "147648" || m.GetConversationID() != "1081" {
+		t.Fatalf("message ids %q %q", m.GetMessageID(), m.GetConversationID())
+	}
+}
