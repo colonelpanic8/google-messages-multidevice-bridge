@@ -463,7 +463,7 @@ func (b *Bridge) syncLoop(ctx context.Context) {
 		b.mu.Lock()
 		b.status.SyncState = "running"
 		b.mu.Unlock()
-		err := b.reconcile(ctx, seen)
+		err := b.reconcile(ctx, seen, func() { b.phoneAnswered(ctx, before) })
 		b.mu.Lock()
 		if err != nil {
 			failures++
@@ -479,23 +479,28 @@ func (b *Bridge) syncLoop(ctx context.Context) {
 				b.status.SyncState = "metadata_refreshed"
 			}
 			b.status.LastSync = &now
-			if b.status.Updated.Equal(before.Updated) && ctx.Err() == nil {
-				if !b.status.Phone || b.status.State != "connected" {
-					b.recordConnectionEventLocked("sync_reached_phone")
-				}
-				b.setStateLocked("connected")
-				b.status.Phone = true
-				b.phoneCause = ""
-				b.status.Reason, b.status.Detail = "", ""
-				b.status.Updated = now
-			}
 		}
 		b.mu.Unlock()
-		if err == nil {
-			wake(b.sendWake)
-			wake(b.historyWake)
-		}
 	}
+}
+
+// phoneAnswered marks the phone reachable after a sync round trip, unless a
+// connection event arrived since the sync began.
+func (b *Bridge) phoneAnswered(ctx context.Context, before Status) {
+	b.mu.Lock()
+	if b.status.Updated.Equal(before.Updated) && ctx.Err() == nil {
+		if !b.status.Phone || b.status.State != "connected" {
+			b.recordConnectionEventLocked("sync_reached_phone")
+		}
+		b.setStateLocked("connected")
+		b.status.Phone = true
+		b.phoneCause = ""
+		b.status.Reason, b.status.Detail = "", ""
+		b.status.Updated = time.Now().UTC()
+	}
+	b.mu.Unlock()
+	wake(b.sendWake)
+	wake(b.historyWake)
 }
 func (b *Bridge) apply(snap provider.Snapshot, watermark uint64) error {
 	added, err := b.Store.Apply(snap.Event, snap.Private, &watermark)
@@ -522,7 +527,10 @@ type reconciled struct {
 // reconcile refreshes recent conversations. With a seen map it skips message
 // fetches for conversations unchanged since a fetch within fullReconcileEvery
 // and records the ones it fetches; a nil map fetches every conversation.
-func (b *Bridge) reconcile(ctx context.Context, seen map[string]reconciled) error {
+// answered runs once the phone has answered the conversation list. The phone
+// drops an occasional message fetch, so one unanswered fetch neither hides
+// that it is reachable nor stops the remaining conversations from syncing.
+func (b *Bridge) reconcile(ctx context.Context, seen map[string]reconciled, answered func()) error {
 	p := b.getProvider()
 	if p == nil {
 		return provider.ErrUnavailable
@@ -540,6 +548,10 @@ func (b *Bridge) reconcile(ctx context.Context, seen map[string]reconciled) erro
 	if err != nil {
 		return err
 	}
+	if answered != nil {
+		answered()
+	}
+	var fetchErr error
 	for _, c := range convs {
 		if err = b.apply(c, watermark); err != nil {
 			return err
@@ -557,7 +569,13 @@ func (b *Bridge) reconcile(ctx context.Context, seen map[string]reconciled) erro
 		messages, err := p.Messages(callCtx, c.Event.EntityID)
 		done()
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+			if fetchErr == nil {
+				fetchErr = fmt.Errorf("conversation %s: %w", id, err)
+			}
+			continue
 		}
 		for _, m := range messages {
 			if err = b.apply(m, mark); err != nil {
@@ -568,7 +586,7 @@ func (b *Bridge) reconcile(ctx context.Context, seen map[string]reconciled) erro
 			seen[id] = reconciled{snapshot: snapshot, at: time.Now()}
 		}
 	}
-	return nil
+	return fetchErr
 }
 func (b *Bridge) MarkRead(ctx context.Context, conv, id string) error {
 	b.mutationMu.RLock()
