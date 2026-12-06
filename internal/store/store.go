@@ -156,12 +156,20 @@ func (s *Store) Contacts() ([]byte, error) {
 	return data, err
 }
 
+// ErrInvalidEvent rejects a record that cannot be stored. The database is
+// unaffected, so callers must not treat it as a storage failure.
+var ErrInvalidEvent = errors.New("invalid event")
+
+func validEvent(event Event) bool {
+	return event.Type != "" && event.EntityID != "" && json.Valid(event.Data)
+}
+
 func sequence(id uint64) []byte { b := make([]byte, 8); binary.BigEndian.PutUint64(b, id); return b }
 
 // Append suppresses identical consecutive snapshots, but retains later changes.
 func (s *Store) Append(event Event) (bool, error) {
-	if event.Type == "" || event.EntityID == "" || !json.Valid(event.Data) {
-		return false, errors.New("invalid event")
+	if !validEvent(event) {
+		return false, ErrInvalidEvent
 	}
 	return s.appendConditional(event, nil)
 }
@@ -178,6 +186,9 @@ func (s *Store) appendConditional(event Event, watermark *uint64) (bool, error) 
 // Apply commits the snapshot, private attachment metadata and any matching send
 // observation together. watermark is captured before a history request begins.
 func (s *Store) Apply(event Event, private map[string][]byte, watermark *uint64) (bool, error) {
+	if !validEvent(event) {
+		return false, ErrInvalidEvent
+	}
 	changed := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		key := event.Type + ":" + event.EntityID
@@ -255,8 +266,8 @@ func (s *Store) Apply(event Event, private map[string][]byte, watermark *uint64)
 	return changed, err
 }
 func (s *Store) appendTx(tx *bolt.Tx, event Event) (bool, error) {
-	if event.Type == "" || event.EntityID == "" || !json.Valid(event.Data) {
-		return false, errors.New("invalid event")
+	if !validEvent(event) {
+		return false, ErrInvalidEvent
 	}
 	var canonical bytes.Buffer
 	if err := json.Compact(&canonical, event.Data); err != nil {

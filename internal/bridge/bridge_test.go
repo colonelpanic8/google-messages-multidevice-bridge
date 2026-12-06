@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/provider"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/store"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -75,6 +76,21 @@ func TestUpdatesWithoutEntityIDAreDroppedNotFatal(t *testing.T) {
 	items, err := b.Store.Events(0, 100)
 	if err != nil || len(items) != 1 || items[0].EntityID != "c1" {
 		t.Fatalf("stored events: %+v %v", items, err)
+	}
+}
+
+func TestInvalidRecordsAreDroppedNotStorageFailures(t *testing.T) {
+	b := testBridge(t)
+	invalid := provider.Snapshot{Event: store.Event{Type: "message", Data: []byte(`{}`)}}
+	if err := b.persist(invalid); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.apply(invalid, 0); err != nil {
+		t.Fatal(err)
+	}
+	status := b.Status()
+	if b.storageErr != nil || status.State == "storage_failed" || status.DroppedUpdates != 2 {
+		t.Fatalf("status: %v %s dropped=%d", b.storageErr, status.State, status.DroppedUpdates)
 	}
 }
 

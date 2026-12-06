@@ -178,6 +178,10 @@ func (b *Bridge) storageFailure(err error) {
 // persist commits before the error-aware provider callback admits its ACK.
 func (b *Bridge) persist(snap provider.Snapshot) error {
 	changed, err := b.Store.Apply(snap.Event, snap.Private, nil)
+	if errors.Is(err, store.ErrInvalidEvent) {
+		b.droppedUpdate(err)
+		return nil
+	}
 	if err != nil {
 		b.storageFailure(err)
 		return fmt.Errorf("%w: %v", ErrStorage, err)

@@ -745,3 +745,19 @@ func TestPrepareSendsFromStoredConversationWithoutAskingThePhone(t *testing.T) {
 		t.Fatalf("incomplete stored conversation: %v, phone asked %d times", err, asked)
 	}
 }
+
+func TestConversationPageReportsRecordsWithoutIDs(t *testing.T) {
+	fake := &fakeGoogleClient{list: func(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{Name: "no id"}, {ConversationID: "c1"}}}, nil
+	}}
+	g := newGoogle(fake)
+	var skipped []error
+	g.Skipped = func(err error) { skipped = append(skipped, err) }
+	out, _, err := g.ConversationPage(context.Background(), "inbox", nil)
+	if err != nil || len(out) != 1 || out[0].Event.EntityID != "c1" {
+		t.Fatalf("page: %+v %v", out, err)
+	}
+	if len(skipped) != 1 || !errors.Is(skipped[0], ErrNoEntityID) {
+		t.Fatalf("skipped: %v", skipped)
+	}
+}
