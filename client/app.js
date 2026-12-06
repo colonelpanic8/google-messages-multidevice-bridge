@@ -27,6 +27,7 @@ import {
   fullImageFor,
   highlightRuns,
   importStatus,
+  syncSummary,
   initials,
   insertMention,
   isGroup,
@@ -2423,6 +2424,7 @@ function renderAbout() {
   rows.push(el("dt", "Bridge"), buildLine(status.build));
   $("about").replaceChildren(...rows);
 }
+const DROP_WARNING_MS = 60 * 60 * 1000;
 function renderStatus() {
   renderAbout();
   if (status.network === "whatsapp") {
@@ -2440,13 +2442,10 @@ function renderStatus() {
   const report = token ? phoneReport(status.phone_report) : "";
   $("phone-report").hidden = !report;
   $("phone-report").textContent = report;
-  $("sync-status").textContent = status.last_sync
-    ? `Recent history checked ${new Date(status.last_sync).toLocaleTimeString()}.${
-        status.sync_state === "failed" ? " Latest check failed." : ""
-      }`
-    : token
-      ? "Recent history has not been reconciled yet."
-      : "";
+  const sync = syncSummary(status);
+  $("sync-status").textContent = token
+    ? [...sync.lines, sync.warning].filter(Boolean).join(" ")
+    : "";
   const previousCount =
     (status.previous_session_conversations || 0) +
     (status.previous_session_messages || 0);
@@ -2471,7 +2470,13 @@ function renderStatus() {
         ? "Your phone isn't answering. Reconnecting starts a fresh session with it."
         : "Retry the connection. If credentials changed, pair again.";
   const banner = $("banner");
-  banner.hidden = !token || providerState === "connected";
+  const dropWarning =
+    providerState === "connected" &&
+    status.last_dropped_update &&
+    Date.now() - new Date(status.last_dropped_update) < DROP_WARNING_MS
+      ? sync.warning
+      : "";
+  banner.hidden = !token || (providerState === "connected" && !dropWarning);
   banner.className = `banner${needsAction ? " error" : ""}`;
   const action = $("banner-action");
   action.onclick = null;
@@ -2492,6 +2497,8 @@ function renderStatus() {
     action.onclick = retryConnection;
   } else if (providerState === "connecting") {
     $("banner-text").textContent = "Connecting to your phone…";
+  } else if (dropWarning) {
+    $("banner-text").textContent = dropWarning;
   } else {
     const since =
       providerState === "degraded" && status.state_since

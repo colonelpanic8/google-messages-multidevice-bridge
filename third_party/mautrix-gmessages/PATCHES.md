@@ -99,6 +99,12 @@ be disabled from outside the package.
     continuation token (response field 3, echoed in request field 3). It sets
     the page and batch sizes equally so each request needs one response.
     Failed or looping pages discard the incomplete snapshot.
+12. `ids.go`, `event_handler.go`: since 2026-12-05 the phone omits the top-level
+    `Conversation.conversationID` and `Message.messageID`/`conversationID`,
+    sending them only in `someKindOfGroupID.conversationID` and
+    `anotherMessageID.messageID`. Every decrypted payload is walked after
+    decoding and missing top-level IDs (including `TypingData`) are filled from
+    those fields; IDs that are present are left alone.
 
 ## Known wrong upstream behavior, not fixed here
 

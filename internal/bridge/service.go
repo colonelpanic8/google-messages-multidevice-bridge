@@ -500,6 +500,7 @@ func (b *Bridge) syncLoop(ctx context.Context) {
 func (b *Bridge) apply(snap provider.Snapshot, watermark uint64) error {
 	added, err := b.Store.Apply(snap.Event, snap.Private, &watermark)
 	if added {
+		b.dataReceived()
 		b.Hub.Notify()
 	}
 	if err != nil {

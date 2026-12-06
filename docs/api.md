@@ -93,6 +93,16 @@ as `{"at", "event"}`; it is kept in memory and starts empty when the bridge rest
 Events named `alert_<type>` are alerts the phone sent about itself, such as
 `alert_mobile_data_connection` or `alert_push_throttle_started`.
 
+`last_sync` is when a reconciliation round trip last succeeded; it advances even
+when the phone returned nothing new. `last_data_received` is when data from the
+provider (a live update, reconciliation, or history import) last changed stored
+history. It survives restarts, but its stored copy is written at most once a
+minute. `dropped_updates` counts provider updates since the bridge started that
+could not be stored because they carried no conversation or message ID, and
+`last_dropped_update` is when the latest arrived. A recent `last_sync` alongside
+a stale `last_data_received` or a growing `dropped_updates` means the bridge is
+connected but not ingesting.
+
 `phone_report` is the latest the phone has said through those alerts:
 `network` (`wifi` or `mobile_data`), `session` (`active`, `inactive`,
 `timed_out`, or `idle`, describing a web session), `battery_low`, and

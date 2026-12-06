@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,20 +19,25 @@ import (
 var ErrStorage = errors.New("storage failure")
 
 type Status struct {
-	Build                 buildinfo.Info `json:"build"`
-	Network               string         `json:"network"`
-	State                 string         `json:"state"`
-	Reason                string         `json:"reason,omitempty"`
-	Detail                string         `json:"detail,omitempty"`
-	Updated               time.Time      `json:"updated"`
-	StateSince            time.Time      `json:"state_since"`
-	Transport             bool           `json:"transport_connected"`
-	Phone                 bool           `json:"phone_responsive"`
-	SyncState             string         `json:"sync_state"`
-	LastSync              *time.Time     `json:"last_sync,omitempty"`
-	SessionEpoch          uint64         `json:"session_epoch"`
-	PreviousConversations int            `json:"previous_session_conversations"`
-	PreviousMessages      int            `json:"previous_session_messages"`
+	Build      buildinfo.Info `json:"build"`
+	Network    string         `json:"network"`
+	State      string         `json:"state"`
+	Reason     string         `json:"reason,omitempty"`
+	Detail     string         `json:"detail,omitempty"`
+	Updated    time.Time      `json:"updated"`
+	StateSince time.Time      `json:"state_since"`
+	Transport  bool           `json:"transport_connected"`
+	Phone      bool           `json:"phone_responsive"`
+	SyncState  string         `json:"sync_state"`
+	LastSync   *time.Time     `json:"last_sync,omitempty"`
+	// LastDataReceived is when provider data last changed stored history;
+	// LastSync only means a sync round trip succeeded.
+	LastDataReceived      *time.Time `json:"last_data_received,omitempty"`
+	DroppedUpdates        int        `json:"dropped_updates,omitempty"`
+	LastDroppedUpdate     *time.Time `json:"last_dropped_update,omitempty"`
+	SessionEpoch          uint64     `json:"session_epoch"`
+	PreviousConversations int        `json:"previous_session_conversations"`
+	PreviousMessages      int        `json:"previous_session_messages"`
 	// Oldest first, so a client can tell a flapping connection from a stuck one.
 	ConnectionEvents []ConnectionEvent `json:"connection_events,omitempty"`
 	PhoneReport      PhoneReport       `json:"phone_report"`
@@ -98,6 +104,9 @@ type Bridge struct {
 	stopped          bool
 	pairing          bool
 
+	lastData      time.Time
+	lastDataSaved time.Time
+
 	syncEvery   time.Duration
 	sendRetry   time.Duration
 	sendTimeout time.Duration
@@ -119,7 +128,14 @@ func (b *Bridge) Status() Status {
 		}
 		status.Detail += fmt.Sprintf("%d WhatsApp pending events quarantined", b.whatsappQuarantined)
 	}
+	lastData := b.lastData
 	b.mu.RUnlock()
+	if saved, err := b.Store.LastDataReceived(); err == nil && saved.After(lastData) {
+		lastData = saved
+	}
+	if !lastData.IsZero() {
+		status.LastDataReceived = &lastData
+	}
 	if summary, err := b.Store.SessionSummary(); err == nil {
 		status.SessionEpoch = summary.Epoch
 		status.PreviousConversations = summary.PreviousConversations
@@ -167,9 +183,38 @@ func (b *Bridge) persist(snap provider.Snapshot) error {
 		return fmt.Errorf("%w: %v", ErrStorage, err)
 	}
 	if changed {
+		b.dataReceived()
 		b.Hub.Notify()
 	}
 	return nil
+}
+
+const lastDataSaveEvery = time.Minute
+
+func (b *Bridge) dataReceived() {
+	now := time.Now().UTC()
+	b.mu.Lock()
+	b.lastData = now
+	save := now.Sub(b.lastDataSaved) >= lastDataSaveEvery
+	if save {
+		b.lastDataSaved = now
+	}
+	b.mu.Unlock()
+	if save {
+		if err := b.Store.MarkDataReceived(now); err != nil {
+			stdlog.Printf("%s record data received: %v", b.Network(), err)
+		}
+	}
+}
+
+func (b *Bridge) droppedUpdate(err error) {
+	stdlog.Printf("%s dropped phone update: %v", b.Network(), err)
+	now := time.Now().UTC()
+	b.mu.Lock()
+	b.status.DroppedUpdates++
+	b.status.LastDroppedUpdate = &now
+	b.mu.Unlock()
+	b.Hub.Notify()
 }
 func (b *Bridge) closeHandler() {
 	b.eventMu.Lock()

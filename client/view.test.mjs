@@ -14,6 +14,7 @@ import {
   fullImageFor,
   highlightRuns,
   importStatus,
+  syncSummary,
   initials,
   insertMention,
   layoutThread,
@@ -734,4 +735,32 @@ test("participantByID looks up participants without linear scans", () => {
   assert.equal(participantByID(conversation, "p2")?.name, "Grace");
   assert.equal(participantByID(conversation, "missing"), undefined);
   assert.equal(participantByID({}, "p1"), undefined);
+});
+
+test("sync summary separates new data from successful checks", () => {
+  const now = new Date(2026, 11, 5, 23, 30);
+  const at = (h, m) => new Date(2026, 11, 5, h, m).toISOString();
+  const stale = syncSummary(
+    { last_sync: at(23, 29), last_data_received: at(17, 18) },
+    now,
+  );
+  assert.match(stale.lines[0], /^Last new data from phone: .*\(6 h ago\)\.$/);
+  assert.match(stale.lines[1], /^Recent history checked .*\(1 min ago\)\.$/);
+  assert.equal(stale.warning, "");
+  const dropping = syncSummary(
+    {
+      last_sync: at(23, 29),
+      dropped_updates: 3,
+      last_dropped_update: at(23, 20),
+    },
+    now,
+  );
+  assert.equal(
+    dropping.lines[0],
+    "No new data from the phone has been recorded yet.",
+  );
+  assert.match(
+    dropping.warning,
+    /^3 phone updates could not be read, most recently .*\(10 min ago\)\. Some messages may be missing\.$/,
+  );
 });
