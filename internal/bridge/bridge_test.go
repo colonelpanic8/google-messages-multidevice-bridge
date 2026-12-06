@@ -58,8 +58,19 @@ func TestUpdatesWithoutEntityIDAreDroppedNotFatal(t *testing.T) {
 	if err := b.Handle(&gmproto.Conversation{ConversationID: "c1"}); err != nil {
 		t.Fatal(err)
 	}
-	if b.storageErr != nil || b.Status().State == "storage_failed" {
-		t.Fatalf("storage failure: %v %s", b.storageErr, b.Status().State)
+	status := b.Status()
+	if b.storageErr != nil || status.State == "storage_failed" {
+		t.Fatalf("storage failure: %v %s", b.storageErr, status.State)
+	}
+	if status.DroppedUpdates != 4 || status.LastDroppedUpdate == nil {
+		t.Fatalf("dropped updates: %d %v", status.DroppedUpdates, status.LastDroppedUpdate)
+	}
+	if status.LastDataReceived == nil {
+		t.Fatal("stored conversation did not record data received")
+	}
+	saved, err := b.Store.LastDataReceived()
+	if err != nil || !saved.Equal(*status.LastDataReceived) {
+		t.Fatalf("persisted data received %v %v", saved, err)
 	}
 	items, err := b.Store.Events(0, 100)
 	if err != nil || len(items) != 1 || items[0].EntityID != "c1" {

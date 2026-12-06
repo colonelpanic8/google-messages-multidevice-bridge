@@ -1151,3 +1151,50 @@ export function composeHint(recipients, contactBook) {
     return "Type international numbers such as +14155550100.";
   return "Pick contacts, or type an international number such as +14155550100.";
 }
+
+function sinceLabel(value, now) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const minutes = Math.max(0, Math.round((now - date) / 60000));
+  const ago =
+    minutes < 1
+      ? "just now"
+      : minutes < 60
+        ? `${minutes} min ago`
+        : minutes < 48 * 60
+          ? `${Math.round(minutes / 60)} h ago`
+          : `${Math.round(minutes / 1440)} days ago`;
+  const when = sameDay(date, now)
+    ? clockTime(date)
+    : `${dayLabel(date, now)} ${clockTime(date)}`;
+  return `${when} (${ago})`;
+}
+
+// A successful history check only proves the phone answered. The bridge also
+// reports when data from it last changed anything and how many updates it
+// could not read, which is what shows whether syncing actually works.
+export function syncSummary(status, now = new Date()) {
+  const lines = [];
+  if (status.last_data_received)
+    lines.push(
+      `Last new data from phone: ${sinceLabel(status.last_data_received, now)}.`,
+    );
+  else lines.push("No new data from the phone has been recorded yet.");
+  if (status.last_sync)
+    lines.push(
+      `Recent history checked ${sinceLabel(status.last_sync, now)}.${
+        status.sync_state === "failed" ? " Latest check failed." : ""
+      }`,
+    );
+  else lines.push("Recent history has not been reconciled yet.");
+  let warning = "";
+  if (status.dropped_updates) {
+    warning = `${status.dropped_updates} phone update${
+      status.dropped_updates === 1 ? "" : "s"
+    } could not be read`;
+    if (status.last_dropped_update)
+      warning += `, most recently ${sinceLabel(status.last_dropped_update, now)}`;
+    warning += ". Some messages may be missing.";
+  }
+  return { lines, warning };
+}

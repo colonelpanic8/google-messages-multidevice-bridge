@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"regexp"
 	"strings"
 	"sync"
@@ -240,6 +241,7 @@ func snapshotsOf[T proto.Message](messages []T) ([]Snapshot, error) {
 	for _, message := range messages {
 		s, err := SnapshotOf(message)
 		if errors.Is(err, ErrNoEntityID) {
+			log.Printf("skipped provider record: %v", err)
 			continue
 		}
 		if err != nil {

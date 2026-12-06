@@ -25,7 +25,7 @@ type googleConnection struct{ client *libgm.Client }
 func (g *googleConnection) ingest(b *Bridge, msg proto.Message) error {
 	snapshot, err := provider.SnapshotOf(msg)
 	if errors.Is(err, provider.ErrNoEntityID) {
-		stdlog.Printf("%s dropped phone update: %v", b.Network(), err)
+		b.droppedUpdate(err)
 		return nil
 	}
 	if err != nil {
@@ -69,7 +69,7 @@ func (g *googleConnection) Handle(b *Bridge, event any) error {
 		if e.IsOld {
 			snap, err := provider.SnapshotOf(e.Message)
 			if errors.Is(err, provider.ErrNoEntityID) {
-				stdlog.Printf("%s dropped phone update: %v", b.Network(), err)
+				b.droppedUpdate(err)
 				return nil
 			}
 			if err != nil {
