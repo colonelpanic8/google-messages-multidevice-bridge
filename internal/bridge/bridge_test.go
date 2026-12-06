@@ -42,6 +42,31 @@ func TestProviderMessagesPersistButTypingDoesNot(t *testing.T) {
 	}
 }
 
+func TestUpdatesWithoutEntityIDAreDroppedNotFatal(t *testing.T) {
+	b := testBridge(t)
+	for _, event := range []any{
+		&gmproto.Conversation{},
+		&gmproto.Message{ConversationID: "c1"},
+		&libgm.WrappedMessage{Message: &gmproto.Message{}},
+		&libgm.WrappedMessage{Message: &gmproto.Message{}, IsOld: true},
+		&gmproto.TypingData{},
+	} {
+		if err := b.Handle(event); err != nil {
+			t.Fatalf("%T: %v", event, err)
+		}
+	}
+	if err := b.Handle(&gmproto.Conversation{ConversationID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.storageErr != nil || b.Status().State == "storage_failed" {
+		t.Fatalf("storage failure: %v %s", b.storageErr, b.Status().State)
+	}
+	items, err := b.Store.Events(0, 100)
+	if err != nil || len(items) != 1 || items[0].EntityID != "c1" {
+		t.Fatalf("stored events: %+v %v", items, err)
+	}
+}
+
 func TestSlowSubscriberCannotBlockIngestion(t *testing.T) {
 	h := NewHub()
 	slow, stop := h.Subscribe()
