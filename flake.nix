@@ -45,7 +45,7 @@
             # Covers third_party/mautrix-gmessages too, which go.mod replaces with
             # a local path: editing that copy changes the vendored tree, so this
             # hash must be updated or the build silently reuses the cached one.
-            vendorHash = "sha256-GZmXsSRnq1zTwMFVg0/JSWhYBXYotUe6KUJXiTuJInI=";
+            vendorHash = "sha256-hS/hamgnt9YS6dmL4xT80/0SrUKmbDp/c2gE0KOPWJY=";
 
             meta = {
               description = "One Google Messages or WhatsApp connection for all your devices";
