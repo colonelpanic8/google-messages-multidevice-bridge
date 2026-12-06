@@ -37,7 +37,7 @@ func TestPeriodicReconcileFetchesOnlyChangedOrStaleConversations(t *testing.T) {
 	run := func(want ...string) {
 		t.Helper()
 		fetched = nil
-		if err := b.reconcile(context.Background(), seen); err != nil {
+		if err := b.reconcile(context.Background(), seen, nil); err != nil {
 			t.Fatal(err)
 		}
 		if len(fetched) != len(want) {

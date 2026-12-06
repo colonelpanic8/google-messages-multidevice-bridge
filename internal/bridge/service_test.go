@@ -138,7 +138,7 @@ func TestReconciliationRepairsMissingMessageWithoutRegressingLiveReceipt(t *test
 			return []provider.Snapshot{snapshot(t, "message", "m1", old), snapshot(t, "message", "m2", missing)}, nil
 		},
 	}
-	if err := b.reconcile(context.Background(), nil); err != nil {
+	if err := b.reconcile(context.Background(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := b.Store.Record("message", "m1")
@@ -269,7 +269,7 @@ func TestReconciliationChecksUnchangedConversationsAndFencesDuplicateLiveReceipt
 		},
 	})
 	for range 2 {
-		if err := b.reconcile(context.Background(), nil); err != nil {
+		if err := b.reconcile(context.Background(), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -566,7 +566,7 @@ func (f *fakeProvider) ConversationPage(ctx context.Context, folder string, curs
 }
 
 func TestHistoryBootstrapsPhoneWithoutClientReady(t *testing.T) {
-	for _, outcome := range []string{"success", "unavailable", "newer-disconnect"} {
+	for _, outcome := range []string{"success", "unavailable", "newer-disconnect", "message-timeout"} {
 		t.Run(outcome, func(t *testing.T) {
 			b := testBridge(t)
 			b.setStatus("connecting", "")
@@ -579,7 +579,12 @@ func TestHistoryBootstrapsPhoneWithoutClientReady(t *testing.T) {
 						return nil, err
 					}
 				}
+				if outcome == "message-timeout" {
+					return []provider.Snapshot{snapshot(t, "conversation", "c1", model.Conversation{Schema: 1, ID: "c1"})}, nil
+				}
 				return nil, nil
+			}, messages: func(context.Context, string) ([]provider.Snapshot, error) {
+				return nil, provider.ErrUnavailable
 			}}
 			if err := b.Handle(&events.ListenRecovered{}); err != nil {
 				t.Fatal(err)
@@ -595,6 +600,10 @@ func TestHistoryBootstrapsPhoneWithoutClientReady(t *testing.T) {
 					if outcome == "success" {
 						if status.State != "connected" || !status.Phone || status.LastSync == nil {
 							t.Fatalf("history did not establish liveness: %+v", status)
+						}
+					} else if outcome == "message-timeout" {
+						if status.SyncState != "failed" || status.State != "connected" || !status.Phone {
+							t.Fatalf("an answered conversation list did not establish liveness: %+v", status)
 						}
 					} else if status.State == "connected" || status.Phone {
 						t.Fatalf("history invented liveness: %+v", status)
@@ -719,5 +728,30 @@ func TestQueueDoesNotWaitForMarkRead(t *testing.T) {
 	close(release)
 	if err := <-read; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReconcileContinuesPastOneUnansweredFetch(t *testing.T) {
+	b := testBridge(t)
+	b.provider = &fakeProvider{conversations: func(context.Context) ([]provider.Snapshot, error) {
+		return []provider.Snapshot{
+			snapshot(t, "conversation", "c1", model.Conversation{Schema: 1, ID: "c1"}),
+			snapshot(t, "conversation", "c2", model.Conversation{Schema: 1, ID: "c2"}),
+		}, nil
+	}, messages: func(_ context.Context, id string) ([]provider.Snapshot, error) {
+		if id == "c1" {
+			return nil, provider.ErrUnavailable
+		}
+		return []provider.Snapshot{snapshot(t, "message", "m2", model.Message{Schema: 1, ID: "m2", ConversationID: "c2", Time: time.Now()})}, nil
+	}}
+	seen := map[string]reconciled{}
+	if err := b.reconcile(context.Background(), seen, nil); !errors.Is(err, provider.ErrUnavailable) {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if _, err := b.Store.Record("message", "m2"); err != nil {
+		t.Fatalf("later conversation not synced: %v", err)
+	}
+	if _, ok := seen["c1"]; ok {
+		t.Fatal("failed conversation marked reconciled")
 	}
 }
