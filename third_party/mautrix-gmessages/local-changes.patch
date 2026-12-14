@@ -784,7 +784,7 @@ index 77a7107..f784d85 100644
  		return nil, errors.New("input data is too short")
  	}
 diff --git a/upstream/pkg/libgm/event_handler.go b/local/pkg/libgm/event_handler.go
-index 44d04c0..8f842ad 100644
+index 44d04c0..1771473 100644
 --- a/upstream/pkg/libgm/event_handler.go
 +++ b/local/pkg/libgm/event_handler.go
 @@ -7,6 +7,7 @@ import (
@@ -867,7 +867,7 @@ index 44d04c0..8f842ad 100644
  func (c *Client) logContent(res *IncomingRPCMessage, thingID string, contentHash []byte) {
  	if c.Logger.Trace().Enabled() && (res.DecryptedData != nil || res.DecryptedMessage != nil) {
  		evt := c.Logger.Trace().Bool("is_old", res.IsOld)
-@@ -165,34 +182,41 @@ func (c *Client) logContent(res *IncomingRPCMessage, thingID string, contentHash
+@@ -165,34 +182,43 @@ func (c *Client) logContent(res *IncomingRPCMessage, thingID string, contentHash
  	}
  }
  
@@ -893,12 +893,14 @@ index 44d04c0..8f842ad 100644
  }
  
  func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
++	isOld := rawMsg.BugleRoute == gmproto.BugleRoute_DataEvent && c.consumeSkip()
  	msg, err := c.decryptInternalMessage(rawMsg)
  	if err != nil {
  		c.Logger.Err(err).Str("message_id", rawMsg.ResponseID).Msg("Failed to decode incoming RPC message")
 -		c.sessionHandler.queueMessageAck(rawMsg.ResponseID)
  		return
  	}
++	msg.IsOld = isOld
  
 -	c.sessionHandler.queueMessageAck(msg.ResponseID)
  	if c.sessionHandler.receiveResponse(msg) {
@@ -915,7 +917,7 @@ index 44d04c0..8f842ad 100644
  	logEvt := c.Logger.Debug().
  		Str("message_id", msg.ResponseID).
  		Stringer("bugle_route", msg.BugleRoute)
-@@ -202,19 +226,23 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
+@@ -202,19 +228,20 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
  	logEvt.Msg("Received message")
  	switch msg.BugleRoute {
  	case gmproto.BugleRoute_PairEvent:
@@ -926,9 +928,8 @@ index 44d04c0..8f842ad 100644
  	case gmproto.BugleRoute_DataEvent:
 -		if c.skipCount > 0 {
 -			c.skipCount--
-+		if c.consumeSkip() {
- 			msg.IsOld = true
- 		}
+-			msg.IsOld = true
+-		}
  		if !msg.IsOld {
  			c.onPhoneActivity("data event")
  		}
@@ -943,7 +944,7 @@ index 44d04c0..8f842ad 100644
  }
  
  type WrappedMessage struct {
-@@ -225,15 +253,20 @@ type WrappedMessage struct {
+@@ -225,15 +252,20 @@ type WrappedMessage struct {
  
  var hackyLoggedOutBytes = []byte{0x72, 0x00}
  
@@ -968,7 +969,7 @@ index 44d04c0..8f842ad 100644
  		}
  		data, ok := msg.DecryptedMessage.(*gmproto.UpdateEvents)
  		if !ok {
-@@ -241,61 +274,75 @@ func (c *Client) handleUpdatesEvent(msg *IncomingRPCMessage) {
+@@ -241,61 +273,75 @@ func (c *Client) handleUpdatesEvent(msg *IncomingRPCMessage) {
  				Type("data_type", msg.DecryptedMessage).
  				Bool("is_old", msg.IsOld).
  				Msg("Unexpected data type in GET_UPDATES event")
@@ -1059,7 +1060,7 @@ index 44d04c0..8f842ad 100644
  				AccountChangeOrSomethingEvent: evt.AccountChange,
  			})
  
-@@ -316,4 +363,5 @@ func (c *Client) handleUpdatesEvent(msg *IncomingRPCMessage) {
+@@ -316,4 +362,5 @@ func (c *Client) handleUpdatesEvent(msg *IncomingRPCMessage) {
  			Str("evt_data", base64.StdEncoding.EncodeToString(msg.GetMessageData())).
  			Msg("Unexpected response data")
  	}
@@ -2186,7 +2187,7 @@ index 811b2b1..bed211d 100644
  	return
  }
 diff --git a/upstream/pkg/libgm/pair_google.go b/local/pkg/libgm/pair_google.go
-index a1d2147..1278e40 100644
+index a1d2147..cbc61a3 100644
 --- a/upstream/pkg/libgm/pair_google.go
 +++ b/local/pkg/libgm/pair_google.go
 @@ -30,7 +30,6 @@ import (
@@ -2263,7 +2264,7 @@ index a1d2147..1278e40 100644
  	return nil
  }
  
-@@ -371,11 +372,24 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
+@@ -371,11 +372,26 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
  	if err != nil {
  		return "", nil, fmt.Errorf("failed to parse destination UUID: %w", err)
  	}
@@ -2283,6 +2284,7 @@ index a1d2147..1278e40 100644
 +	if err != nil {
 +		return "", nil, err
 +	}
++	c.sessionHandler.startAckInterval(lifecycle)
 +	select {
 +	case <-connected:
 +	case <-pollResult:
@@ -2290,10 +2292,19 @@ index a1d2147..1278e40 100644
 +	case <-ctx.Done():
 +		return "", nil, ctx.Err()
 +	}
++	defer c.flushPairingAcks(bgCtx)
  	ps := NewPairingSession(*destRegDev)
  	clientInit, _, err := ps.PreparePayloads()
  	if err != nil {
-@@ -445,8 +459,7 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
+@@ -414,6 +430,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
+ }
+ 
+ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (string, error) {
++	defer c.flushPairingAcks(ctx)
+ 	finishResp, err := c.sendGaiaPairingMessage(ctx, ps, gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED, ps.FinishPayload)
+ 	if err != nil {
+ 		if errors.Is(err, context.Canceled) {
+@@ -445,8 +462,7 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
  	ukey2ServerKey := doHKDF(ps.NextKey, encryptionKeyInfo, []byte("server"))
  	switch ps.ServerInit.GetConfirmedKeyDerivationVersion() {
  	case 0:
@@ -2303,7 +2314,7 @@ index a1d2147..1278e40 100644
  	case 1:
  		concattedUkeys := make([]byte, 3*32)
  		copy(concattedUkeys[0:32], encryptionKeyInfo)
-@@ -458,13 +471,16 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
+@@ -458,13 +474,16 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
  			copy(concattedUkeys[64:96], ukey2ClientKey)
  		}
  		concattedHash := sha256.Sum256(concattedUkeys)
@@ -2324,7 +2335,7 @@ index a1d2147..1278e40 100644
  }
  
  func byteHash(bytes []byte) (out int32) {
-@@ -485,20 +501,34 @@ func (c *Client) cancelGaiaPairing(ctx context.Context, sess *PairingSession) er
+@@ -485,22 +504,36 @@ func (c *Client) cancelGaiaPairing(ctx context.Context, sess *PairingSession) er
  	})
  }
  
@@ -2362,9 +2373,39 @@ index a1d2147..1278e40 100644
 +	if action == gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED {
 +		msgType = gmproto.MessageType_BUGLE_MESSAGE
  	}
- 	respCh, err := c.sessionHandler.sendAsyncMessage(ctx, SendMessageParams{
+-	respCh, err := c.sessionHandler.sendAsyncMessage(ctx, SendMessageParams{
++	respCh, requestID, err := c.sessionHandler.sendAsyncMessageWithID(ctx, SendMessageParams{
  		Action:      action,
-@@ -530,7 +560,7 @@ func (c *Client) UnpairGaia(ctx context.Context) error {
+ 		Data:        reqContainer,
+ 		DontEncrypt: true,
+@@ -522,15 +555,34 @@ func (c *Client) sendGaiaPairingMessage(ctx context.Context, sess *PairingSessio
+ 		}
+ 		return &respDat, nil
+ 	case <-ctx.Done():
++		c.sessionHandler.cancelResponse(requestID, respCh)
+ 		return nil, ctx.Err()
+ 	}
+ }
+ 
++const pairingAckFlushTimeout = 5 * time.Second
++
++func (c *Client) flushPairingAcks(ctx context.Context) {
++	if ctx == nil || ctx.Err() != nil {
++		c.lifecycleLock.Lock()
++		if c.lifecycle != nil {
++			ctx = c.lifecycle.ctx
++		}
++		c.lifecycleLock.Unlock()
++	}
++	if ctx == nil || ctx.Err() != nil {
++		return
++	}
++	ackCtx, cancel := context.WithTimeout(ctx, pairingAckFlushTimeout)
++	defer cancel()
++	c.sessionHandler.sendAckRequest(ackCtx)
++}
++
+ func (c *Client) UnpairGaia(ctx context.Context) error {
  	return c.sessionHandler.sendMessageNoResponse(ctx, SendMessageParams{
  		Action: gmproto.ActionType_UNPAIR_GAIA_PAIRING,
  		Data: &gmproto.RevokeGaiaPairingRequest{
@@ -2374,7 +2415,7 @@ index a1d2147..1278e40 100644
  	})
  }
 diff --git a/upstream/pkg/libgm/session_handler.go b/local/pkg/libgm/session_handler.go
-index ba2e484..d7c32bb 100644
+index ba2e484..84eb8e4 100644
 --- a/upstream/pkg/libgm/session_handler.go
 +++ b/local/pkg/libgm/session_handler.go
 @@ -34,6 +34,16 @@ const responseHardTimeout = 60 * time.Second
@@ -2555,13 +2596,15 @@ index ba2e484..d7c32bb 100644
  }
  
  func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
-@@ -162,11 +264,22 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
+@@ -162,11 +264,24 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
  	requestID := msg.Message.SessionID
  	s.responseWaitersLock.Lock()
  	ch, ok := s.responseWaiters[requestID]
-+	if !ok && isGaiaPairingAction(msg.Message.Action) {
++	if !ok && !msg.IsOld && isGaiaPairingAction(msg.Message.Action) {
 +		// Gaia pairing responses carry a server-generated session ID rather than
 +		// the request ID, so the only usable correlation is the pairing action.
++		// Restrict this fallback to live responses so replayed backlog messages
++		// from earlier pairing attempts cannot hijack an active pairing waiter.
 +		if pendingID, found := s.gaiaPairingWaiters[msg.Message.Action]; found {
 +			if ch, ok = s.responseWaiters[pendingID]; ok {
 +				requestID = pendingID
@@ -2578,7 +2621,7 @@ index ba2e484..d7c32bb 100644
  	s.responseWaitersLock.Unlock()
  	// Ditto activity is handled by the pinger directly
  	if msg.Message.Action != gmproto.ActionType_NOTIFY_DITTO_ACTIVITY {
-@@ -245,6 +358,7 @@ func (s *SessionHandler) sendUserMessage(ctx context.Context, actionType gmproto
+@@ -245,6 +360,7 @@ func (s *SessionHandler) sendUserMessage(ctx context.Context, actionType gmproto
  		Action:        actionType,
  		Data:          encryptedData,
  		UserInitiated: true,
@@ -2586,7 +2629,7 @@ index ba2e484..d7c32bb 100644
  	})
  }
  
-@@ -259,11 +373,15 @@ type SendMessageParams struct {
+@@ -259,11 +375,15 @@ type SendMessageParams struct {
  	MessageType gmproto.MessageType
  
  	UserInitiated bool
@@ -2603,7 +2646,7 @@ index ba2e484..d7c32bb 100644
  
  	requestID := params.RequestID
  	if requestID == "" {
-@@ -275,7 +393,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
+@@ -275,7 +395,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
  	}
  
  	message := &gmproto.OutgoingRPCMessage{
@@ -2612,7 +2655,7 @@ index ba2e484..d7c32bb 100644
  		Data: &gmproto.OutgoingRPCMessage_Data{
  			RequestID:  requestID,
  			BugleRoute: gmproto.BugleRoute_DataEvent,
-@@ -286,18 +404,18 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
+@@ -286,18 +406,18 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
  		},
  		Auth: &gmproto.OutgoingRPCMessage_Auth{
  			RequestID:        requestID,
@@ -2635,7 +2678,7 @@ index ba2e484..d7c32bb 100644
  	}
  	var encryptedData, unencryptedData []byte
  	if params.Data != nil {
-@@ -309,7 +427,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
+@@ -309,7 +429,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
  		if params.DontEncrypt {
  			unencryptedData = serializedData
  		} else {
@@ -2644,7 +2687,7 @@ index ba2e484..d7c32bb 100644
  			if err != nil {
  				return "", nil, err
  			}
-@@ -340,20 +458,42 @@ func (s *SessionHandler) queueMessageAck(messageID string) {
+@@ -340,20 +460,42 @@ func (s *SessionHandler) queueMessageAck(messageID string) {
  	}
  }
  
@@ -2696,7 +2739,7 @@ index ba2e484..d7c32bb 100644
  	s.ackMapLock.Lock()
  	dataToAck := s.ackMap
  	s.ackMap = nil
-@@ -362,16 +502,17 @@ func (s *SessionHandler) sendAckRequest() {
+@@ -362,16 +504,17 @@ func (s *SessionHandler) sendAckRequest() {
  		return
  	}
  	ackMessages := make([]*gmproto.AckMessageRequest_Message, len(dataToAck))
@@ -2716,7 +2759,7 @@ index ba2e484..d7c32bb 100644
  			Network:          s.client.AuthData.AuthNetwork(),
  			ConfigVersion:    util.ConfigMessage,
  		},
-@@ -382,8 +523,10 @@ func (s *SessionHandler) sendAckRequest() {
+@@ -382,8 +525,10 @@ func (s *SessionHandler) sendAckRequest() {
  	if s.client.AuthData.HasCookies() {
  		url = util.AckMessagesURLGoogle
  	}
