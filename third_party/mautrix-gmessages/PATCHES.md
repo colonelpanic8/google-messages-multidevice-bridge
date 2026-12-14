@@ -105,18 +105,17 @@ be disabled from outside the package.
     `anotherMessageID.messageID`. Every decrypted payload is walked after
     decoding and missing top-level IDs (including `TypingData`) are filled from
     those fields; IDs that are present are left alone.
-
-## Known wrong upstream behavior, not fixed here
-
-- The version 1 verification emoji list does not match what the phone displays,
-  so the emoji shown during pairing is usually not one of the three offered.
-  Google reordered the list rather than appending to it, and it could not be
-  recovered from the version 0 ordering: solving for a list length that explains
-  two observed prompts yields no common candidate. The server confirms
-  verification code version 1 regardless of what is proposed, so version 0's
-  correct list cannot be selected the way key derivation version 0 can. Until the
-  real list is known, confirming a pairing means choosing among the three emojis
-  the phone offers.
+13. `event_handler.go`, `session_handler.go`, `pair_google.go`: Gaia pairing
+    now starts the ACK ticker during `StartGaiaPairing`, flushes queued ACKs
+    before returning from `StartGaiaPairing` and `FinishGaiaPairing`, and
+    cancels pending pairing waiters on timeout/cancellation so failed pairing
+    attempts do not leave unacknowledged responses replaying in Google's queue.
+    `HandleRPCMsg` consumes `skipCount` before checking `receiveResponse`, and
+    the action-only `gaiaPairingWaiters` correlation ignores `IsOld` messages so
+    stale replayed `CREATE_GAIA_PAIRING_CLIENT_INIT` replies from earlier
+    attempts are ACKed and discarded instead of hijacking a new pairing waiter
+    and producing mismatched pairing emojis (libgm's version 1 emoji list
+    matches Google Messages on Android).
 
 ## Accepted upstream limitations
 
