@@ -43,7 +43,11 @@ window.performanceFixture = {
     .getByRole("menuitem", { name: "Go to start of conversation" })
     .click();
   await page.waitForFunction(
-    () => document.getElementById("rows").children.length === 3000,
+    () => Number(document.getElementById("rows").dataset.count) === 3000,
+  );
+  assert(
+    (await page.locator("#rows > .row, #rows > .divider").count()) < 200,
+    "Long threads must virtualize rows instead of mounting all 3000 nodes",
   );
   const historyMilliseconds = Date.now() - start;
   assert(
@@ -209,7 +213,10 @@ window.performanceFixture = {
       samples.push({
         query,
         milliseconds: f.measurements.lastListMilliseconds,
-        matches: document.getElementById("conversations").children.length,
+        matches: Number(document.getElementById("conversations").dataset.count),
+        mounted: document.querySelectorAll(
+          "#conversations > button.conversation",
+        ).length,
       });
     }
     // The last of 2,000 rows jumps to the top, shifting every row above it.
@@ -266,8 +273,9 @@ window.performanceFixture = {
   assert(
     list.searches[0].matches === 111 &&
       list.searches[1].matches === 1111 &&
-      list.searches[2].matches === 2004,
-    "Filtering and restoring the conversation list must preserve matches",
+      list.searches[2].matches === 2004 &&
+      list.searches[2].mounted < 100,
+    "Filtering and restoring the conversation list must preserve matches while virtualizing DOM nodes",
   );
   if (verify) {
     await page.evaluate(() =>
@@ -278,7 +286,8 @@ window.performanceFixture = {
       () => window.performanceFixture.message()?.text === "Message 1500",
     );
     await page.waitForFunction(
-      () => document.getElementById("conversations").children.length === 4,
+      () =>
+        Number(document.getElementById("conversations").dataset.count) === 4,
     );
   }
   return { historyMilliseconds, ...result, switchRequests: requests, list };

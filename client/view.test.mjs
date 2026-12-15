@@ -29,6 +29,7 @@ import {
   previewLine,
   queuePosition,
   resolveMentions,
+  rowHeightEstimate,
   typedRecipient,
   reactedByMe,
   reactionNames,
@@ -41,6 +42,8 @@ import {
   threadOutbox,
   sendRetryDelay,
   upsertConversationOrder,
+  variableVirtualWindow,
+  virtualWindow,
   visibleIndexRange,
 } from "./view.mjs";
 
@@ -763,4 +766,83 @@ test("sync summary separates new data from successful checks", () => {
     dropping.warning,
     /^3 phone updates could not be read, most recently .*\(10 min ago\)\. Some messages may be missing\.$/,
   );
+});
+
+test("virtualWindow bounds fixed-height list slices with spacers", () => {
+  assert.deepEqual(virtualWindow(0, 0, 800, 68, 10), {
+    start: 0,
+    end: 0,
+    top: 0,
+    bottom: 0,
+  });
+  assert.deepEqual(virtualWindow(10, 0, 800, 68, 10), {
+    start: 0,
+    end: 10,
+    top: 0,
+    bottom: 0,
+  });
+  const topSlice = virtualWindow(1600, 0, 680, 68, 5);
+  assert.deepEqual(topSlice, {
+    start: 0,
+    end: 15,
+    top: 0,
+    bottom: 1585 * 68,
+  });
+  const midSlice = virtualWindow(1600, 68 * 500, 680, 68, 5);
+  assert.deepEqual(midSlice, {
+    start: 495,
+    end: 515,
+    top: 495 * 68,
+    bottom: 1085 * 68,
+  });
+  const bottomSlice = virtualWindow(1600, 68 * 1590, 680, 68, 5);
+  assert.equal(bottomSlice.end, 1600);
+  assert.equal(bottomSlice.bottom, 0);
+});
+
+test("variableVirtualWindow slices variable-height prefix offsets cleanly", () => {
+  assert.deepEqual(
+    variableVirtualWindow(new Float64Array([0]), 0, 0, 800, 200),
+    {
+      start: 0,
+      end: 0,
+      top: 0,
+      bottom: 0,
+    },
+  );
+  const heights = [40, 100, 60, 240, 60, 60, 60, 60, 60, 60];
+  const offsets = new Float64Array(heights.length + 1);
+  let y = 0;
+  for (let i = 0; i < heights.length; i++) {
+    offsets[i] = y;
+    y += heights[i];
+  }
+  offsets[heights.length] = y;
+  const nearTop = variableVirtualWindow(offsets, y, 0, 150, 50);
+  assert.equal(nearTop.start, 0);
+  assert.equal(nearTop.top, 0);
+  assert.equal(nearTop.end, 3);
+  const nearBottom = variableVirtualWindow(offsets, y, y - 150, 150, 50);
+  assert.equal(nearBottom.end, heights.length);
+  assert.equal(nearBottom.bottom, 0);
+  assert.ok(nearBottom.start > 0);
+});
+
+test("rowHeightEstimate distinguishes dividers, text, replies, and media", () => {
+  assert.equal(rowHeightEstimate({ kind: "divider" }), 42);
+  const plain = rowHeightEstimate({
+    kind: "message",
+    first: false,
+    message: { text: "hi" },
+  });
+  const media = rowHeightEstimate({
+    kind: "message",
+    first: true,
+    message: {
+      reply_to: "m1",
+      reactions: [{ emoji: "👍" }],
+      attachments: [{ mime_type: "image/jpeg" }],
+    },
+  });
+  assert.ok(media > plain + 200);
 });

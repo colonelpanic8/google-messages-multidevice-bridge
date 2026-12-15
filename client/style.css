@@ -534,6 +534,14 @@ svg {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: strict;
+  transform: translateZ(0);
+}
+.list-spacer,
+.thread-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
+  contain: strict;
 }
 .conversation {
   width: 100%;
@@ -550,8 +558,7 @@ svg {
   transition:
     background-color var(--motion-short) var(--ease-standard),
     color var(--motion-short) var(--ease-standard);
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 40px;
+  contain: layout style;
 }
 .conversation:hover {
   background: color-mix(in srgb, var(--on-surface) 6%, transparent);
@@ -750,6 +757,8 @@ svg {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 24px 8px;
+  contain: strict;
+  transform: translateZ(0);
 }
 #rows {
   display: flex;
@@ -810,25 +819,14 @@ svg {
   font-size: 12px;
   color: var(--on-surface-variant);
   padding: 16px 0 8px;
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 16px;
+  contain: layout style;
 }
 .row {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   max-width: 72%;
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 44px;
-}
-/* Keep the newest screenful and any active row unclipped so scrolling to the
-   bottom lands on the exact pixel and reaction menus never clip. */
-#rows > :nth-last-child(-n + 24),
-.row:hover,
-.row:focus-within,
-.row.react-open,
-.row.find-current {
-  content-visibility: visible;
+  contain: layout style;
 }
 .row.outgoing {
   align-self: flex-end;
@@ -1404,6 +1402,7 @@ button.reaction:hover {
   position: relative;
   flex-shrink: 0;
   padding: 8px 16px 12px;
+  contain: layout style;
 }
 .mention-list {
   position: absolute;
@@ -1456,6 +1455,8 @@ button.reaction:hover {
   flex: 1;
   min-width: 0;
   position: relative;
+  contain: layout style;
+  transform: translateZ(0);
 }
 /* The hidden copy sizes the composer without measuring or collapsing the input. */
 .compose-input textarea,

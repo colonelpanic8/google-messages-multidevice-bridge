@@ -54,6 +54,7 @@ import {
   reactedByMe,
   reactionTitle,
   resolveMentions,
+  rowHeightEstimate,
   searchMatches,
   sendRetryDelay,
   slidingRows,
@@ -63,7 +64,8 @@ import {
   typedRecipient,
   upsertConversationOrder,
   URL_HINT,
-  visibleIndexRange,
+  variableVirtualWindow,
+  virtualWindow,
 } from "/view.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -196,56 +198,7 @@ function animateIn(node) {
 }
 
 // FLIP: measure before the reorder, then play the old position back so rows
-// that moved slide into place instead of jumping. Every read comes before the
-// first write: a read after an animation has started re-resolves the style of
-// every row animated so far, which froze a long list for seconds per reorder.
-// Only rows on screen before or after the reorder can animate, so measuring
-// just those avoids O(N) layout queries on long conversation lists.
-function measureRows(container, order) {
-  if (stillMotion.matches || !presenting) return undefined;
-  const children = container.children;
-  const count = children.length;
-  if (!count) return undefined;
-  const view = container.getBoundingClientRect();
-  let start, end;
-  if (container.scrollTop === 0) {
-    start = 0;
-    end = -1;
-    for (let i = 0; i < count; i++) {
-      if (children[i].getBoundingClientRect().top >= view.bottom) break;
-      end = i;
-    }
-  } else {
-    [start, end] = visibleIndexRange(
-      count,
-      (index) => children[index].getBoundingClientRect(),
-      view.top,
-      view.bottom,
-    );
-  }
-  const candidates = new Set();
-  const margin = 4;
-  const fromStart = Math.max(0, start - margin);
-  const fromEnd = Math.min(count - 1, Math.max(end, start) + margin);
-  for (let i = fromStart; i <= fromEnd; i++) candidates.add(children[i]);
-  const toEnd = Math.min(order.length - 1, Math.max(end, start) + margin);
-  for (let i = fromStart; i <= toEnd; i++) {
-    const node = order[i];
-    if (node && node.parentNode === container) candidates.add(node);
-  }
-  if (order.length < count && end >= order.length - margin) {
-    const visible = Math.max(1, end - start + 1);
-    const tailStart = Math.max(0, order.length - visible - margin * 2);
-    for (let i = tailStart; i < order.length; i++) {
-      const node = order[i];
-      if (node && node.parentNode === container) candidates.add(node);
-    }
-  }
-  const before = new Map();
-  for (const node of candidates)
-    before.set(node, node.getBoundingClientRect().top);
-  return before;
-}
+// that moved slide into place instead of jumping.
 function slideRows(before, container) {
   if (!before || !before.size) return;
   const view = container.getBoundingClientRect();
@@ -268,15 +221,37 @@ function notice(message) {
   $("notice").hidden = !message;
   if (message) noticeTimer = setTimeout(() => notice(""), 6000);
 }
-function autogrow() {
-  $("compose-size").textContent = $("text").value + " ";
+let composeExpanded = false;
+let composeSingleLineChars = 0;
+let composeCapped = false;
+function updateComposeSingleLineChars() {
+  const width = $("text").clientWidth;
+  // 14px is a conservative upper bound for 15px proportional ASCII glyphs, so
+  // single-line ASCII drafts within this budget cannot wrap and need no DOM write.
+  composeSingleLineChars = width > 64 ? Math.floor((width - 48) / 14) : 0;
+}
+function autogrow(value = $("text").value) {
+  if (
+    !composeExpanded &&
+    composeSingleLineChars > 0 &&
+    value.length <= composeSingleLineChars &&
+    !value.includes("\n") &&
+    !/[^\x20-\x7e]/.test(value)
+  )
+    return;
+  const next = value ? `${value} ` : " ";
+  const mirror = $("compose-size");
+  if (mirror.textContent !== next) mirror.textContent = next;
+  composeExpanded = value.length > 0;
 }
 // Only a draft past the height cap may scroll; rounding elsewhere must not show a scrollbar.
 new ResizeObserver(([{ target }]) => {
-  target.parentElement.classList.toggle(
-    "capped",
-    target.scrollHeight > target.clientHeight,
-  );
+  updateComposeSingleLineChars();
+  const capped = target.scrollHeight > target.clientHeight;
+  if (capped !== composeCapped) {
+    composeCapped = capped;
+    target.parentElement.classList.toggle("capped", capped);
+  }
 }).observe($("compose-size"));
 
 // Rendering is batched per animation frame; state changes mark parts dirty.
@@ -665,12 +640,36 @@ async function stream(currentGeneration) {
 
 // --- Conversation list ------------------------------------------------------
 
+const LIST_OVERSCAN = 12;
 const listNodes = new Map();
+const seenListIDs = new Set();
+const listTopSpacer = el("div", undefined, "list-spacer");
+const listBottomSpacer = el("div", undefined, "list-spacer");
+let listItems = [];
+let listRowHeight = 68;
+let listWindowStart = 0,
+  listWindowEnd = 0;
+let listScrollFrame;
 let listRendered = false;
 $("conversations").onclick = (event) => {
   const row = event.target.closest?.("button.conversation");
   if (row?.dataset.id) void select(row.dataset.id);
 };
+$("conversations").addEventListener(
+  "scroll",
+  () => {
+    if (listScrollFrame || !listItems.length) return;
+    listScrollFrame = requestAnimationFrame(() => {
+      listScrollFrame = undefined;
+      mountListWindow();
+    });
+  },
+  { passive: true },
+);
+if (typeof ResizeObserver === "function")
+  new ResizeObserver(() => {
+    if (listItems.length) mountListWindow();
+  }).observe($("conversations"));
 function buildConversationNode(conversation) {
   const node = el("button", undefined, "conversation");
   node.type = "button";
@@ -722,7 +721,8 @@ function syncConversationEntry(conversation, day, now, freshNodes) {
       avatarKey: "",
     };
     listNodes.set(conversation.id, entry);
-    if (listRendered) freshNodes.push(entry.node);
+    if (freshNodes && !seenListIDs.has(conversation.id))
+      freshNodes.push(entry.node);
   }
   const signature = conversationSignature(conversation, day);
   if (entry.signature !== signature) {
@@ -730,6 +730,119 @@ function syncConversationEntry(conversation, day, now, freshNodes) {
     entry.signature = signature;
   }
   return entry.node;
+}
+function reconcileChildren(container, desired) {
+  let child = container.firstElementChild;
+  if (!child || child.classList.contains("list-empty")) {
+    const fragment = document.createDocumentFragment();
+    for (const node of desired) fragment.append(node);
+    container.replaceChildren(fragment);
+    return;
+  }
+  let batch = null;
+  const flush = () => {
+    if (!batch) return;
+    container.insertBefore(batch, child);
+    batch = null;
+  };
+  for (const node of desired) {
+    if (child === node) {
+      flush();
+      child = child.nextElementSibling;
+      continue;
+    }
+    (batch ??= document.createDocumentFragment()).append(node);
+  }
+  flush();
+  while (child) {
+    const next = child.nextElementSibling;
+    child.remove();
+    child = next;
+  }
+}
+function mountListWindow({
+  force = false,
+  animateReorder = false,
+  freshNodes = null,
+  now = new Date(),
+  day = listRenderedDay || new Date().toDateString(),
+} = {}) {
+  const container = $("conversations");
+  const total = listItems.length;
+  if (!total) return;
+  const win = virtualWindow(
+    total,
+    container.scrollTop,
+    container.clientHeight || 800,
+    listRowHeight,
+    LIST_OVERSCAN,
+  );
+  if (!force && win.start === listWindowStart && win.end === listWindowEnd)
+    return;
+
+  // Measure mounted rows before any DOM write so FLIP slides only visible rows.
+  let placed;
+  if (animateReorder && !stillMotion.matches && presenting && listNodes.size) {
+    let changed = win.start !== listWindowStart || win.end !== listWindowEnd;
+    if (!changed) {
+      let idx = win.start;
+      for (
+        let child = container.firstElementChild;
+        child;
+        child = child.nextElementSibling
+      ) {
+        if (!child.classList.contains("conversation")) continue;
+        if (child.dataset.id !== listItems[idx++]?.id) {
+          changed = true;
+          break;
+        }
+      }
+      if (idx !== win.end) changed = true;
+    }
+    if (changed) {
+      placed = new Map();
+      for (const entry of listNodes.values())
+        if (entry.node.parentNode === container)
+          placed.set(entry.node, entry.node.getBoundingClientRect().top);
+    }
+  }
+
+  const mounted = new Set();
+  const visible = [];
+  for (let i = win.start; i < win.end; i++) {
+    const conversation = listItems[i];
+    mounted.add(conversation.id);
+    visible.push(syncConversationEntry(conversation, day, now, freshNodes));
+  }
+  for (const [id, entry] of listNodes) {
+    if (!mounted.has(id)) {
+      entry.node.remove();
+      listNodes.delete(id);
+    }
+  }
+  const desired = [];
+  if (win.top > 0) {
+    listTopSpacer.style.height = `${win.top}px`;
+    desired.push(listTopSpacer);
+  }
+  for (const node of visible) desired.push(node);
+  if (win.bottom > 0) {
+    listBottomSpacer.style.height = `${win.bottom}px`;
+    desired.push(listBottomSpacer);
+  }
+  reconcileChildren(container, desired);
+  listWindowStart = win.start;
+  listWindowEnd = win.end;
+
+  const measured = visible[0]?.offsetHeight;
+  if (measured > 0 && Math.abs(measured - listRowHeight) >= 1) {
+    listRowHeight = measured;
+    if (win.start > 0)
+      listTopSpacer.style.height = `${win.start * listRowHeight}px`;
+    if (win.end < total)
+      listBottomSpacer.style.height = `${(total - win.end) * listRowHeight}px`;
+  }
+  if (placed?.size) slideRows(placed, container);
 }
 function renderList() {
   const query = $("search").value;
@@ -768,81 +881,25 @@ function renderList() {
         );
     }
   }
-  const freshNodes = [];
-  const incrementalOnly =
-    listRendered &&
-    !listStructureDirty &&
-    day === listRenderedDay &&
-    query === lastListQuery;
-  const fullReplace = listStructureDirty || query !== lastListQuery;
+  const queryChanged = query !== lastListQuery;
+  const fullReplace = listStructureDirty || queryChanged;
   const items = filterConversations(conversationOrder, query);
   const container = $("conversations");
+  listItems = items;
+  container.dataset.count = String(items.length);
+  if (queryChanged) container.scrollTop = 0;
 
-  // Measure before any DOM write (text updates or moves) so reading row
-  // positions reuses the previous frame's layout instead of forcing an extra
-  // synchronous layout pass.
-  let reordered = false;
-  let placed;
-  let existing = container.firstElementChild;
-  const useReplace =
-    !items.length ||
-    !existing ||
-    existing.classList.contains("list-empty") ||
-    (fullReplace && items.length < container.childElementCount / 2);
-  if (!useReplace) {
-    for (const conversation of items) {
-      const node = listNodes.get(conversation.id)?.node;
-      if (!node || existing !== node) {
-        reordered = true;
-        break;
-      }
-      existing = existing.nextElementSibling;
-    }
-    if (!reordered && existing) reordered = true;
-    if (reordered && !fullReplace) {
-      placed = measureRows(
-        container,
-        items.map((conversation) => listNodes.get(conversation.id)?.node),
-      );
-    }
-  }
-
-  let order;
-  if (incrementalOnly) {
-    const toUpdate = new Set(dirtyConversations);
-    if (renderedSelected !== selected) {
-      if (renderedSelected) toUpdate.add(renderedSelected);
-      if (selected) toUpdate.add(selected);
-    }
-    for (const id of toUpdate) {
-      const conversation = conversations.get(id);
-      if (conversation)
-        syncConversationEntry(conversation, day, now, freshNodes);
-    }
-    order = items.map((conversation) => {
-      const entry = listNodes.get(conversation.id);
-      return entry
-        ? entry.node
-        : syncConversationEntry(conversation, day, now, freshNodes);
-    });
-  } else {
-    order = [];
-    for (const conversation of items)
-      order.push(syncConversationEntry(conversation, day, now, freshNodes));
-    if (listNodes.size > conversations.size) {
-      for (const id of listNodes.keys())
-        if (!conversations.has(id)) listNodes.delete(id);
-    }
-  }
   dirtyConversations.clear();
   listStructureDirty = false;
   renderedSelected = selected;
   listRenderedDay = day;
   reportUnread();
-
   lastListQuery = query;
 
   if (!items.length) {
+    listNodes.clear();
+    listWindowStart = 0;
+    listWindowEnd = 0;
     container.replaceChildren(
       el(
         "p",
@@ -852,39 +909,21 @@ function renderList() {
         "list-empty",
       ),
     );
+    for (const id of conversations.keys()) seenListIDs.add(id);
     listRendered = true;
     return;
   }
 
-  if (useReplace) {
-    const fragment = document.createDocumentFragment();
-    for (const node of order) fragment.append(node);
-    container.replaceChildren(fragment);
-  } else if (reordered) {
-    let child = container.firstElementChild;
-    let batch = null;
-    const flush = () => {
-      if (!batch) return;
-      container.insertBefore(batch, child);
-      batch = null;
-    };
-    for (const node of order) {
-      if (child === node) {
-        flush();
-        child = child.nextElementSibling;
-        continue;
-      }
-      (batch ??= document.createDocumentFragment()).append(node);
-    }
-    flush();
-    while (child) {
-      const next = child.nextElementSibling;
-      child.remove();
-      child = next;
-    }
-    slideRows(placed, container);
-  }
-  if (listRendered) for (const node of freshNodes) animateIn(node);
+  const freshNodes = listRendered && !fullReplace ? [] : null;
+  mountListWindow({
+    force: true,
+    animateReorder: !fullReplace && listRendered,
+    freshNodes,
+    now,
+    day,
+  });
+  for (const id of conversations.keys()) seenListIDs.add(id);
+  if (freshNodes?.length) for (const node of freshNodes) animateIn(node);
   listRendered = true;
 }
 
@@ -1400,7 +1439,7 @@ function quoteNode(id, conversation) {
   return node;
 }
 function jumpToMessage(id) {
-  const node = threadNodes.get(`m:${id}`)?.node;
+  const node = ensureMessageMounted(id);
   if (!node) return;
   node.scrollIntoView({
     block: "center",
@@ -1572,8 +1611,19 @@ function buildOutboxRow(row, conversation) {
   return node;
 }
 
+const ROW_GAP = 2;
+const ROW_FIRST_MARGIN = 8;
+const THREAD_OVERSCAN_PX = 900;
 const threadNodes = new Map();
+const threadTopSpacer = el("div", undefined, "thread-spacer");
+const threadBottomSpacer = el("div", undefined, "thread-spacer");
 let threadNodesFor = "";
+let threadWindowStart = 0,
+  threadWindowEnd = 0,
+  threadWindowLayout,
+  threadScrollFrame,
+  threadRenderState,
+  threadLastWidth = 0;
 let threadHeaderConversation,
   threadHeaderSignature,
   threadContextConversation,
@@ -1585,6 +1635,213 @@ let preserveScroll = false;
 let threadSwitching = false;
 let fullHistory;
 let bulkRows = false;
+
+$("messages").addEventListener(
+  "scroll",
+  () => {
+    if (threadScrollFrame || !threadRenderState) return;
+    threadScrollFrame = requestAnimationFrame(() => {
+      threadScrollFrame = undefined;
+      mountThreadWindow();
+    });
+  },
+  { passive: true },
+);
+if (typeof ResizeObserver === "function")
+  new ResizeObserver(([{ contentRect }]) => {
+    if (!threadRenderState) return;
+    const width = Math.round(contentRect.width);
+    const widthChanged =
+      threadLastWidth > 0 && Math.abs(width - threadLastWidth) >= 2;
+    threadLastWidth = width;
+    if (widthChanged) {
+      threadRenderState.entry.rowHeights?.clear();
+      buildThreadOffsets(threadRenderState.entry);
+      mountThreadWindow({ force: true });
+    } else {
+      mountThreadWindow();
+    }
+  }).observe($("messages"));
+
+function rowStride(row, measuredHeight) {
+  return (
+    measuredHeight +
+    (row.kind !== "divider" && row.first ? ROW_FIRST_MARGIN : 0) +
+    ROW_GAP
+  );
+}
+function buildThreadOffsets(entry) {
+  const rows = entry.layout?.rows || [];
+  const heights = (entry.rowHeights ??= new Map());
+  const offsets = new Float64Array(rows.length + 1);
+  let y = 0;
+  for (let i = 0; i < rows.length; i++) {
+    offsets[i] = y;
+    const row = rows[i];
+    y += heights.get(row.key) ?? rowHeightEstimate(row);
+  }
+  offsets[rows.length] = y;
+  entry.offsets = offsets;
+  entry.totalHeight = y;
+}
+function ensureMessageMounted(id) {
+  const key = `m:${id}`;
+  const existing = threadNodes.get(key)?.node;
+  if (existing) return existing;
+  const entry = threads.get(selected);
+  const index = entry?.layout?.indexByKey?.get(key);
+  if (index === undefined || !entry.offsets || !threadRenderState)
+    return undefined;
+  const container = $("messages");
+  const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
+  const rowTop = olderHeight + entry.offsets[index];
+  const rowHeight = entry.offsets[index + 1] - entry.offsets[index];
+  container.scrollTop = Math.max(
+    0,
+    rowTop - (container.clientHeight - rowHeight) / 2,
+  );
+  mountThreadWindow({ force: true });
+  return threadNodes.get(key)?.node;
+}
+function mountThreadWindow({
+  force = false,
+  atBottom = false,
+  replacing = null,
+  bulk = false,
+} = {}) {
+  if (!threadRenderState || threadNodesFor !== selected) return;
+  const { entry, conversation, context, pending } = threadRenderState;
+  const rows = entry.layout?.rows;
+  if (!rows?.length) return;
+  if (!entry.offsets || entry.offsets.length !== rows.length + 1)
+    buildThreadOffsets(entry);
+  const container = $("messages");
+  const rowsNode = $("rows");
+  const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
+  const viewHeight = container.clientHeight || 800;
+  const targetScrollTop = atBottom
+    ? Math.max(0, entry.totalHeight - viewHeight)
+    : Math.max(0, container.scrollTop - olderHeight);
+  const win = variableVirtualWindow(
+    entry.offsets,
+    entry.totalHeight,
+    targetScrollTop,
+    viewHeight,
+    THREAD_OVERSCAN_PX,
+  );
+  if (atBottom) {
+    win.end = rows.length;
+    win.bottom = 0;
+  }
+  if (
+    !force &&
+    win.start === threadWindowStart &&
+    win.end === threadWindowEnd &&
+    threadWindowLayout === entry.layout
+  )
+    return;
+
+  const mounted = new Set();
+  const visible = [];
+  const sliceRows = [];
+  for (let i = win.start; i < win.end; i++) {
+    const row = rows[i];
+    mounted.add(row.key);
+    const signature = rowSignature(row, conversation, pending);
+    let cached = threadNodes.get(row.key);
+    const fresh = !cached;
+    if (
+      !cached ||
+      cached.signature !== signature ||
+      (row.kind !== "divider" && cached.context !== context) ||
+      (row.kind === "message" && cached.message !== row.message)
+    ) {
+      const node =
+        row.kind === "divider"
+          ? el("div", row.label, "divider")
+          : row.kind === "message"
+            ? buildMessageRow(row, conversation)
+            : buildOutboxRow(row, conversation);
+      if (cached) {
+        unobservePreviews(cached.node);
+        cached.node.replaceWith(node);
+        entry.rowHeights?.delete(row.key);
+      }
+      cached = { node, signature, context, message: row.message };
+      threadNodes.set(row.key, cached);
+      if (
+        fresh &&
+        force &&
+        replacing &&
+        !threadSwitching &&
+        !bulk &&
+        !(row.kind === "message" && replacing.has(row.message.id))
+      )
+        animateIn(node);
+    }
+    visible.push(cached.node);
+    sliceRows.push({ index: i, row, node: cached.node });
+  }
+  for (const [key, cached] of threadNodes) {
+    if (!mounted.has(key)) {
+      unobservePreviews(cached.node);
+      cached.node.remove();
+      threadNodes.delete(key);
+    }
+  }
+  const desired = [];
+  if (win.top > 0) {
+    threadTopSpacer.style.height = `${Math.max(0, win.top - ROW_GAP)}px`;
+    desired.push(threadTopSpacer);
+  }
+  for (const node of visible) desired.push(node);
+  if (win.bottom > 0) {
+    threadBottomSpacer.style.height = `${Math.max(0, win.bottom - ROW_GAP)}px`;
+    desired.push(threadBottomSpacer);
+  }
+  if (
+    !rowsNode.firstElementChild ||
+    rowsNode.firstElementChild.classList.contains("skeleton") ||
+    rowsNode.firstElementChild.classList.contains("thread-empty")
+  ) {
+    const fragment = document.createDocumentFragment();
+    for (const node of desired) fragment.append(node);
+    rowsNode.replaceChildren(fragment);
+  } else {
+    reconcileChildren(rowsNode, desired);
+  }
+  threadWindowStart = win.start;
+  threadWindowEnd = win.end;
+  threadWindowLayout = entry.layout;
+
+  // Batch-measure actual heights of mounted rows so scroll positions stay exact.
+  let aboveDelta = 0;
+  let anyChanged = false;
+  const viewportTopInRows = Math.max(0, container.scrollTop - olderHeight);
+  for (const { index, row, node } of sliceRows) {
+    const measured = node.offsetHeight;
+    if (measured <= 0) continue;
+    const stride = rowStride(row, measured);
+    const prev = entry.rowHeights.get(row.key) ?? rowHeightEstimate(row);
+    if (Math.abs(stride - prev) >= 1) {
+      entry.rowHeights.set(row.key, stride);
+      anyChanged = true;
+      if (!atBottom && entry.offsets[index] < viewportTopInRows)
+        aboveDelta += stride - prev;
+    }
+  }
+  if (anyChanged) {
+    buildThreadOffsets(entry);
+    if (win.start > 0)
+      threadTopSpacer.style.height = `${Math.max(0, entry.offsets[win.start] - ROW_GAP)}px`;
+    if (win.end < rows.length)
+      threadBottomSpacer.style.height = `${Math.max(0, entry.totalHeight - entry.offsets[win.end] - ROW_GAP)}px`;
+    if (atBottom) container.scrollTop = container.scrollHeight;
+    else if (aboveDelta !== 0) container.scrollTop += aboveDelta;
+  } else if (atBottom) {
+    container.scrollTop = container.scrollHeight;
+  }
+}
 function rowSignature(row, conversation, pending) {
   if (row.kind === "divider") return row.label;
   if (row.kind === "message")
@@ -1632,6 +1889,27 @@ function renderThread() {
   const now = new Date();
   const day = now.toDateString();
   const currentOutboxVersion = outboxVersionFor(selected);
+  const container = $("messages");
+  const rowsNode = $("rows");
+  // Capture the first visible row before prepending older history so scroll stays pinned.
+  let anchorKey = "";
+  let anchorDelta = 0;
+  if (
+    preserveScroll &&
+    threadNodesFor === selected &&
+    threadRenderState?.entry === entry
+  ) {
+    const viewTop = container.getBoundingClientRect().top;
+    for (const [key, cached] of threadNodes) {
+      if (cached.node.parentNode !== rowsNode) continue;
+      const rect = cached.node.getBoundingClientRect();
+      if (rect.bottom >= viewTop) {
+        anchorKey = key;
+        anchorDelta = rect.top - viewTop;
+        break;
+      }
+    }
+  }
   if (
     !entry.layout ||
     entry.layout.outboxVersion !== currentOutboxVersion ||
@@ -1643,9 +1921,12 @@ function renderThread() {
       { now },
     );
     const byKey = new Map();
+    const indexByKey = new Map();
     const replyRefs = new Map();
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       byKey.set(row.key, row);
+      indexByKey.set(row.key, i);
       const replyTo =
         row.kind === "message"
           ? row.message.reply_to
@@ -1659,11 +1940,14 @@ function renderThread() {
       outboxVersion: currentOutboxVersion,
       rows,
       byKey,
+      indexByKey,
       replyRefs,
     };
     entry.dirtyKeys?.clear();
+    buildThreadOffsets(entry);
   }
   const { rows } = entry.layout;
+  rowsNode.dataset.count = String(rows.length);
   const quick = quickReactions();
   if (
     conversation !== threadContextConversation ||
@@ -1701,15 +1985,21 @@ function renderThread() {
     !entry.scrollToBottom &&
     !preserveScroll
   ) {
+    threadRenderState = { entry, conversation, context, pending };
     if (entry.dirtyKeys?.size) {
-      const container = $("messages");
       const atBottom =
         container.scrollHeight - container.scrollTop - container.clientHeight <
         80;
+      let heightDirty = false;
       for (const key of entry.dirtyKeys) {
         const row = entry.layout.byKey.get(key);
+        if (!row) continue;
+        entry.rowHeights?.delete(key);
         const cached = threadNodes.get(key);
-        if (!row || !cached) continue;
+        if (!cached) {
+          heightDirty = true;
+          continue;
+        }
         const signature = rowSignature(row, conversation, pending);
         const node =
           row.kind === "message"
@@ -1723,8 +2013,12 @@ function renderThread() {
           context,
           message: row.message,
         });
+        const measured = node.offsetHeight;
+        if (measured > 0) entry.rowHeights?.set(key, rowStride(row, measured));
+        heightDirty = true;
       }
       entry.dirtyKeys.clear();
+      if (heightDirty) buildThreadOffsets(entry);
       if (atBottom) container.scrollTop = container.scrollHeight;
     }
     renderThreadStatus();
@@ -1732,8 +2026,6 @@ function renderThread() {
     return;
   }
   entry.dirtyKeys?.clear();
-  const container = $("messages");
-  const rowsNode = $("rows");
   // Messages for a newly selected conversation usually land a render after the
   // switch, so the thread animates once as a whole instead of row by row.
   const switched = threadNodesFor !== selected;
@@ -1742,6 +2034,9 @@ function renderThread() {
     threadNodes.clear();
     rowsNode.replaceChildren();
     threadNodesFor = selected;
+    threadWindowStart = 0;
+    threadWindowEnd = 0;
+    threadWindowLayout = undefined;
     threadSwitching = true;
     animateIn($("thread").querySelector(".thread-header"));
   }
@@ -1753,97 +2048,63 @@ function renderThread() {
       if (item.message_id && threadNodes.has(`o:${item.id}`))
         replacing.add(item.message_id);
   let atBottom = false;
-  let previousHeight = 0;
-  if (!entry.scrollToTop && (preserveScroll || !entry.scrollToBottom)) {
-    previousHeight = container.scrollHeight;
+  if (!entry.scrollToTop && !preserveScroll) {
     atBottom =
-      previousHeight - container.scrollTop - container.clientHeight < 80;
+      entry.scrollToBottom ||
+      container.scrollHeight - container.scrollTop - container.clientHeight <
+        80;
   }
-  const seen = new Set();
-  const order = [];
-  for (const row of rows) {
-    seen.add(row.key);
-    const signature = rowSignature(row, conversation, pending);
-    let cached = threadNodes.get(row.key);
-    const fresh = !cached;
-    if (
-      !cached ||
-      cached.signature !== signature ||
-      (row.kind !== "divider" && cached.context !== context) ||
-      (row.kind === "message" && cached.message !== row.message)
-    ) {
-      const node =
-        row.kind === "divider"
-          ? el("div", row.label, "divider")
-          : row.kind === "message"
-            ? buildMessageRow(row, conversation)
-            : buildOutboxRow(row, conversation);
-      if (cached) {
-        unobservePreviews(cached.node);
-        cached.node.replaceWith(node);
-      }
-      cached = { node, signature, context, message: row.message };
-      threadNodes.set(row.key, cached);
-      if (
-        fresh &&
-        !threadSwitching &&
-        !bulk &&
-        !(row.kind === "message" && replacing.has(row.message.id))
-      )
-        animateIn(node);
-    }
-    order.push(cached.node);
+  threadRenderState = { entry, conversation, context, pending };
+  renderedLayout = entry.layout;
+  renderedContext = renderContext;
+  renderThreadStatus();
+  if (!rows.length) {
+    threadNodes.clear();
+    threadWindowStart = 0;
+    threadWindowEnd = 0;
+    threadWindowLayout = entry.layout;
+    preserveScroll = false;
+    renderFind();
+    return;
   }
-  for (const [key, cached] of threadNodes)
-    if (!seen.has(key)) {
-      unobservePreviews(cached.node);
-      cached.node.remove();
-      threadNodes.delete(key);
+  if (entry.scrollToTop) {
+    container.scrollTop = 0;
+    mountThreadWindow({ force: true, atBottom: false, replacing, bulk: true });
+    container.scrollTop = 0;
+    entry.scrollToTop = false;
+    preserveScroll = false;
+  } else if (preserveScroll && anchorKey) {
+    const anchorIndex = entry.layout.indexByKey.get(anchorKey);
+    const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
+    if (anchorIndex !== undefined) {
+      container.scrollTop = Math.max(
+        0,
+        olderHeight + entry.offsets[anchorIndex] - anchorDelta,
+      );
     }
-  if (!rowsNode.firstElementChild) {
-    const fragment = document.createDocumentFragment();
-    for (const node of order) fragment.append(node);
-    rowsNode.append(fragment);
+    mountThreadWindow({ force: true, atBottom: false, replacing, bulk: true });
+    const anchoredNode = threadNodes.get(anchorKey)?.node;
+    if (anchoredNode) {
+      const nextDelta =
+        anchoredNode.getBoundingClientRect().top -
+        container.getBoundingClientRect().top;
+      if (Math.abs(nextDelta - anchorDelta) >= 1)
+        container.scrollTop += nextDelta - anchorDelta;
+    }
+    preserveScroll = false;
   } else {
-    let child = rowsNode.firstElementChild;
-    let batch = null;
-    const flush = () => {
-      if (!batch) return;
-      rowsNode.insertBefore(batch, child);
-      batch = null;
-    };
-    for (const node of order) {
-      if (child === node) {
-        flush();
-        child = child.nextElementSibling;
-        continue;
-      }
-      (batch ??= document.createDocumentFragment()).append(node);
-    }
-    flush();
-    while (child) {
-      const next = child.nextElementSibling;
-      child.remove();
-      child = next;
-    }
+    mountThreadWindow({
+      force: true,
+      atBottom,
+      replacing: switched ? null : replacing,
+      bulk,
+    });
+    preserveScroll = false;
+    if (atBottom && entry.fetched) entry.scrollToBottom = false;
   }
   if (threadSwitching && rows.length) {
     threadSwitching = false;
     animateIn(rowsNode);
-  }
-  renderedLayout = entry.layout;
-  renderedContext = renderContext;
-  renderThreadStatus();
-  if (entry.scrollToTop) {
-    container.scrollTop = 0;
-    entry.scrollToTop = false;
-    preserveScroll = false;
-  } else if (preserveScroll) {
-    container.scrollTop += container.scrollHeight - previousHeight;
-    preserveScroll = false;
-  } else if (atBottom || entry.scrollToBottom) {
-    container.scrollTop = container.scrollHeight;
-    if (entry.fetched) entry.scrollToBottom = false;
   }
   renderFind();
 }
@@ -2253,9 +2514,9 @@ function chooseMention(candidate) {
   return true;
 }
 
-function renderMentionSuggestions() {
+function renderMentionSuggestions(value = $("text").value) {
   const list = $("mention-suggestions");
-  if (!$("text").value.includes("@") && list.hidden) return;
+  if (!value.includes("@") && list.hidden) return;
   const state = activeMentionSuggestions();
   if (!state) {
     closeMentionSuggestions();
@@ -3282,23 +3543,28 @@ async function sendMessage(conversationID = selected) {
     }
   }
 }
-function typingContentPresent() {
-  return !!$("text").value.trim() || selectedFiles.length > 0;
+function typingContentPresent(value = $("text").value) {
+  return !!value.trim() || selectedFiles.length > 0;
 }
-function scheduleTyping() {
+let typingScheduledFor = "";
+function scheduleTyping(value = $("text").value) {
   if (
     !token ||
     !selected ||
     providerState !== "connected" ||
     !$("send-typing").checked ||
-    !typingContentPresent() ||
+    !typingContentPresent(value) ||
     pendingSends.has(selected)
   )
     return;
+  if (typingTimer && typingScheduledFor === selected) return;
   clearTimeout(typingTimer);
   const delay = Math.max(0, 4000 - (Date.now() - lastTypingAt));
   const conversationID = selected;
+  typingScheduledFor = conversationID;
   typingTimer = setTimeout(async () => {
+    typingTimer = undefined;
+    typingScheduledFor = "";
     const typingGeneration = generation;
     if (
       conversationID !== selected ||
@@ -3498,9 +3764,18 @@ function clearPrivateUI() {
   historyJobs.clear();
   threads.clear();
   listNodes.clear();
+  seenListIDs.clear();
+  listItems = [];
+  listWindowStart = 0;
+  listWindowEnd = 0;
   listRendered = false;
   threadNodes.clear();
   threadNodesFor = "";
+  threadWindowStart = 0;
+  threadWindowEnd = 0;
+  threadWindowLayout = undefined;
+  threadRenderState = undefined;
+  typingScheduledFor = "";
   threadHeaderConversation =
     threadHeaderSignature =
     threadContextConversation =
@@ -4246,11 +4521,12 @@ $("discard-send").onclick = () => {
   invalidate("compose");
 };
 $("text").oninput = () => {
-  if (selected) drafts.set(selected, $("text").value);
+  const value = $("text").value;
+  if (selected) drafts.set(selected, value);
   mentionDismissedAt = -1;
-  autogrow();
-  renderMentionSuggestions();
-  scheduleTyping();
+  autogrow(value);
+  renderMentionSuggestions(value);
+  scheduleTyping(value);
 };
 $("text").onclick = () => renderMentionSuggestions();
 $("text").onblur = () => closeMentionSuggestions();
@@ -4649,7 +4925,12 @@ function stepFind(delta) {
   if (next) void revealMatch(next);
 }
 function renderFind() {
-  const current = finder.open && threadNodes.get(`m:${finder.current}`)?.node;
+  const current =
+    finder.open &&
+    finder.current &&
+    (finder.scroll
+      ? ensureMessageMounted(finder.current)
+      : threadNodes.get(`m:${finder.current}`)?.node);
   for (const node of $("rows").querySelectorAll(".find-current"))
     if (node !== current) node.classList.remove("find-current");
   if (current) {

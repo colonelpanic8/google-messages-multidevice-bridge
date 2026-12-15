@@ -395,6 +395,83 @@ export function visibleIndexRange(length, boundsAt, viewTop, viewBottom) {
   return [start, low - 1];
 }
 
+// Fixed-height virtualized slice [start, end) with spacer heights above/below.
+export function virtualWindow(
+  total,
+  scrollTop,
+  viewHeight,
+  itemHeight,
+  overscan = 10,
+) {
+  if (!total || itemHeight <= 0) return { start: 0, end: 0, top: 0, bottom: 0 };
+  const topEdge = Math.max(0, scrollTop || 0);
+  const height = Math.max(itemHeight, viewHeight || itemHeight);
+  const first = Math.floor(topEdge / itemHeight);
+  const last = Math.ceil((topEdge + height) / itemHeight);
+  const start = Math.max(0, Math.min(total, first - overscan));
+  const end = Math.max(start, Math.min(total, last + overscan));
+  return {
+    start,
+    end,
+    top: start * itemHeight,
+    bottom: (total - end) * itemHeight,
+  };
+}
+
+// Variable-height virtualized slice [start, end) over a prefix-sum offsets
+// array of length total + 1 (where offsets[i] is item i's top and
+// offsets[total] === totalHeight).
+export function variableVirtualWindow(
+  offsets,
+  totalHeight,
+  scrollTop,
+  viewHeight,
+  overscanPx = 900,
+) {
+  const total = Math.max(0, (offsets?.length || 0) - 1);
+  if (!total) return { start: 0, end: 0, top: 0, bottom: 0 };
+  const topBound = Math.max(0, (scrollTop || 0) - overscanPx);
+  const bottomBound =
+    (scrollTop || 0) + Math.max(0, viewHeight || 0) + overscanPx;
+  let low = 0,
+    high = total;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid + 1] <= topBound) low = mid + 1;
+    else high = mid;
+  }
+  const start = Math.min(low, total - 1);
+  low = start;
+  high = total;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid] < bottomBound) low = mid + 1;
+    else high = mid;
+  }
+  const end = Math.max(start + 1, Math.min(total, low));
+  return {
+    start,
+    end,
+    top: offsets[start],
+    bottom: Math.max(0, totalHeight - offsets[end]),
+  };
+}
+
+export function rowHeightEstimate(row) {
+  if (!row) return 64;
+  if (row.kind === "divider") return 42;
+  const message = row.kind === "message" ? row.message : null;
+  const hasMedia = message?.attachments?.some((attachment) => {
+    const type = (attachment.mime_type || "").toLowerCase();
+    return type.startsWith("image/") || type.startsWith("video/");
+  });
+  let height = hasMedia ? 240 : 56;
+  if (row.first) height += 8;
+  if (message?.reactions?.length) height += 24;
+  if (message?.reply_to) height += 44;
+  return height;
+}
+
 // Rows worth sliding after a reorder: the ones that moved and are on screen at
 // either end of the move. One conversation jumping to the top shifts every row
 // above its old place, and animating all of those stalls a long list.
