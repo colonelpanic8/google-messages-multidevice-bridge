@@ -13,6 +13,9 @@ import {
   quoteSnippet,
   filterConversations,
   fullImageFor,
+  fuzzyMatchConversations,
+  fuzzyScore,
+  highlightPositions,
   highlightRuns,
   importStatus,
   syncSummary,
@@ -874,4 +877,120 @@ test("appendThreadMessage matches full layoutThread for newer messages", () => {
     text: "earlier",
   };
   assert.equal(appendThreadMessage(rows, older, now), null);
+});
+
+test("fuzzyScore prefers exact, prefix, and word-boundary alignments over scattered hits", () => {
+  const exact = fuzzyScore("Alex", "alex");
+  const prefix = fuzzyScore("Alex Rivera", "alex");
+  const midWord = fuzzyScore("Galaxia", "alex");
+  assert.ok(exact && prefix && !midWord);
+  assert.ok(exact.score > prefix.score);
+
+  const initialsHit = fuzzyScore("Book club", "bc");
+  const scatteredHit = fuzzyScore("abba club", "bc");
+  assert.deepEqual(initialsHit.positions, [0, 5]);
+  assert.ok(initialsHit.score > scatteredHit.score);
+
+  const subseq = fuzzyScore("Weekend plans", "wknd");
+  assert.deepEqual(subseq.positions, [0, 3, 5, 6]);
+  assert.equal(fuzzyScore("Weekend plans", "xyz"), null);
+});
+
+test("highlightPositions merges adjacent indices into runs", () => {
+  assert.deepEqual(highlightPositions("Weekend plans", [6, 0, 5, 3, 5]), [
+    { text: "W", match: true },
+    { text: "ee" },
+    { text: "k", match: true },
+    { text: "e" },
+    { text: "nd", match: true },
+    { text: " plans" },
+  ]);
+  assert.deepEqual(highlightPositions("Book club", []), [
+    { text: "Book club" },
+  ]);
+});
+
+test("fuzzyMatchConversations prioritizes previous and deprioritizes current on empty query", () => {
+  const list = [
+    { id: "c1", name: "Weekend plans", updated: at(30), participants: [] },
+    { id: "c2", name: "Book club", updated: at(20), participants: [] },
+    { id: "c3", name: "Project notes", updated: at(10), participants: [] },
+  ];
+  const empty = fuzzyMatchConversations(list, "", {
+    currentID: "c1",
+    previousID: "c3",
+  });
+  assert.deepEqual(
+    empty.map((entry) => [entry.conversation.id, entry.tag]),
+    [
+      ["c3", "Previous"],
+      ["c2", ""],
+      ["c1", "Current"],
+    ],
+  );
+});
+
+test("fuzzyMatchConversations supports fuzzy, orderless, participant, and digit matching", () => {
+  const list = [
+    {
+      id: "c1",
+      name: "Weekend plans",
+      updated: at(30),
+      participants: [
+        { id: "p1", name: "Alex Rivera", address: "+1 415 555-0100" },
+        { id: "me", name: "You", is_me: true },
+      ],
+    },
+    {
+      id: "c2",
+      name: "Book club",
+      updated: at(20),
+      participants: [
+        { id: "p1", name: "Alex Rivera", address: "+14155550100" },
+        { id: "p2", name: "Sam Okafor", address: "+442071838750" },
+        { id: "me", name: "You", is_me: true },
+      ],
+    },
+    {
+      id: "c3",
+      name: "",
+      updated: at(10),
+      participants: [{ id: "p3", address: "+1 (303) 555-0142" }],
+    },
+  ];
+
+  const subseq = fuzzyMatchConversations(list, "wknd");
+  assert.equal(subseq.length, 1);
+  assert.equal(subseq[0].conversation.id, "c1");
+  assert.deepEqual(subseq[0].nameMatches, [0, 3, 5, 6]);
+
+  const orderless = fuzzyMatchConversations(list, "club book");
+  assert.equal(orderless.length, 1);
+  assert.equal(orderless[0].conversation.id, "c2");
+  assert.deepEqual(highlightPositions("Book club", orderless[0].nameMatches), [
+    { text: "Book", match: true },
+    { text: " " },
+    { text: "club", match: true },
+  ]);
+
+  const byMember = fuzzyMatchConversations(list, "sam book");
+  assert.equal(byMember.length, 1);
+  assert.equal(byMember[0].conversation.id, "c2");
+  assert.equal(byMember[0].detail, "Sam Okafor");
+  assert.deepEqual(byMember[0].detailMatches, [0, 1, 2]);
+
+  const byDigits = fuzzyMatchConversations(list, "303555");
+  assert.equal(byDigits.length, 1);
+  assert.equal(byDigits[0].conversation.id, "c3");
+  assert.equal(byDigits[0].detail, "");
+  assert.deepEqual(
+    highlightPositions("+1 (303) 555-0142", byDigits[0].nameMatches),
+    [
+      { text: "+1 (" },
+      { text: "303", match: true },
+      { text: ") " },
+      { text: "555", match: true },
+      { text: "-0142" },
+    ],
+  );
 });

@@ -26,6 +26,8 @@ import {
   filterConversations,
   formatSize,
   fullImageFor,
+  fuzzyMatchConversations,
+  highlightPositions,
   highlightRuns,
   importStatus,
   syncSummary,
@@ -90,6 +92,7 @@ let token = "",
   streamHeard = 0,
   generation = 0;
 let selected = "",
+  previousSelected = "",
   composing = false;
 const conversations = new Map();
 const dirtyConversations = new Set();
@@ -957,6 +960,8 @@ function renderList() {
         );
     }
   }
+  if (hadDataChange && $("switcher-dialog").open)
+    renderSwitcher({ preserveActive: true });
   const queryChanged = query !== lastListQuery;
   const fullReplace = listStructureDirty || queryChanged;
   const prevNeedle = lastListQuery.trim().toLowerCase();
@@ -1305,6 +1310,14 @@ function appendHighlighted(parent, text, query) {
     return;
   }
   for (const run of highlightRuns(text, query))
+    parent.append(run.match ? el("mark", run.text) : run.text);
+}
+function appendMatchedPositions(parent, text, positions) {
+  if (!positions?.length) {
+    if (text) parent.append(text);
+    return;
+  }
+  for (const run of highlightPositions(text, positions))
     parent.append(run.match ? el("mark", run.text) : run.text);
 }
 function textBubble(text, extraClass = "", options = {}) {
@@ -2969,12 +2982,243 @@ document.addEventListener("keydown", (event) => {
   if (
     (event.ctrlKey || event.metaKey) &&
     !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === "k" &&
+    !$("app").hidden
+  ) {
+    if ($("switcher-dialog").open) {
+      event.preventDefault();
+      $("switcher-dialog").close();
+      return;
+    }
+    if (!document.querySelector("dialog[open]")) {
+      event.preventDefault();
+      openSwitcher();
+      return;
+    }
+  }
+  if (
+    (event.ctrlKey || event.metaKey) &&
+    !event.altKey &&
     event.key.toLowerCase() === "f" &&
     !$("thread").hidden &&
     !document.querySelector("dialog[open]")
   ) {
     event.preventDefault();
     openFind();
+  }
+});
+
+// --- Conversation switcher --------------------------------------------------
+
+const SWITCHER_LIMIT = 50;
+const switcher = {
+  matches: [],
+  total: 0,
+  active: 0,
+  returnFocus: null,
+  selectedConversation: false,
+};
+
+function openSwitcher() {
+  if ($("app").hidden) return;
+  if ($("switcher-dialog").open) {
+    $("switcher-dialog").close();
+    return;
+  }
+  switcher.returnFocus =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  switcher.selectedConversation = false;
+  switcher.active = 0;
+  $("switcher-input").value = "";
+  if (!conversationOrder)
+    conversationOrder = sortConversations(conversations.values());
+  openDialog("switcher-dialog");
+  renderSwitcher();
+  $("switcher-input").focus();
+}
+
+function renderSwitcher({ preserveActive = false } = {}) {
+  const ordered =
+    conversationOrder || sortConversations(conversations.values());
+  const query = $("switcher-input").value;
+  const previousActiveID = preserveActive
+    ? switcher.matches[switcher.active]?.conversation.id || ""
+    : "";
+  const allMatches = fuzzyMatchConversations(ordered, query, {
+    currentID: selected,
+    previousID: previousSelected,
+  });
+  switcher.total = allMatches.length;
+  switcher.matches = allMatches.slice(0, SWITCHER_LIMIT);
+  if (previousActiveID) {
+    const kept = switcher.matches.findIndex(
+      (entry) => entry.conversation.id === previousActiveID,
+    );
+    switcher.active = kept >= 0 ? kept : 0;
+  } else {
+    switcher.active = 0;
+  }
+
+  $("switcher-count").textContent =
+    switcher.total > switcher.matches.length
+      ? `${switcher.matches.length}/${switcher.total}`
+      : String(switcher.total);
+
+  const list = $("switcher-list");
+  if (!switcher.matches.length) {
+    list.replaceChildren(
+      el(
+        "p",
+        conversations.size
+          ? "No matching conversations."
+          : "No conversations yet.",
+        "switcher-empty",
+      ),
+    );
+    $("switcher-input").removeAttribute("aria-activedescendant");
+    return;
+  }
+
+  const now = new Date();
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < switcher.matches.length; i++) {
+    const match = switcher.matches[i];
+    const { conversation } = match;
+    const isActive = i === switcher.active;
+    const row = el(
+      "button",
+      undefined,
+      `switcher-item${isActive ? " active" : ""}${conversation.unread ? " unread" : ""}`,
+    );
+    row.type = "button";
+    row.id = `switcher-option-${i}`;
+    row.dataset.index = String(i);
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(isActive));
+
+    const avatar = el("div", undefined, "avatar");
+    fillAvatar(avatar, conversation);
+
+    const head = el("span", undefined, "switcher-head");
+    const name = el("span", undefined, "name");
+    appendMatchedPositions(name, displayName(conversation), match.nameMatches);
+    head.append(name);
+    if (match.tag) head.append(el("span", match.tag, "switcher-tag"));
+
+    const time = el("span", listTime(conversation.updated, now), "time");
+
+    const sub = el("span", undefined, "sub");
+    if (match.detail)
+      appendMatchedPositions(sub, match.detail, match.detailMatches);
+    else sub.textContent = previewLine(conversation);
+
+    const badge = el("span", undefined, "badge");
+    badge.hidden = !conversation.unread;
+
+    row.append(avatar, head, time, sub, badge);
+    fragment.append(row);
+  }
+  const previousScrollTop = preserveActive ? list.scrollTop : 0;
+  list.replaceChildren(fragment);
+  $("switcher-input").setAttribute(
+    "aria-activedescendant",
+    `switcher-option-${switcher.active}`,
+  );
+  list.scrollTop = previousScrollTop;
+  if (preserveActive)
+    list.children[switcher.active]?.scrollIntoView({ block: "nearest" });
+}
+
+function stepSwitcher(delta, { clamp = false } = {}) {
+  const count = switcher.matches.length;
+  if (!count) return;
+  const previous = switcher.active;
+  const next = clamp
+    ? Math.max(0, Math.min(count - 1, previous + delta))
+    : (previous + delta + count) % count;
+  if (next === previous) return;
+  switcher.active = next;
+  const list = $("switcher-list");
+  const prevRow = list.children[previous];
+  const nextRow = list.children[next];
+  if (prevRow) {
+    prevRow.classList.remove("active");
+    prevRow.setAttribute("aria-selected", "false");
+  }
+  if (nextRow) {
+    nextRow.classList.add("active");
+    nextRow.setAttribute("aria-selected", "true");
+    $("switcher-input").setAttribute("aria-activedescendant", nextRow.id);
+    nextRow.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function confirmSwitcher(index = switcher.active) {
+  const match = switcher.matches[index];
+  if (!match) return;
+  const id = match.conversation.id;
+  switcher.selectedConversation = true;
+  $("switcher-dialog").close();
+  void select(id);
+  requestAnimationFrame(() => {
+    if (
+      selected === id &&
+      !composing &&
+      !$("thread").hidden &&
+      !$("text").disabled &&
+      !$("text").readOnly
+    )
+      $("text").focus();
+  });
+}
+
+$("switcher-dialog").onclose = () => {
+  const target = !switcher.selectedConversation ? switcher.returnFocus : null;
+  switcher.returnFocus = null;
+  switcher.matches = [];
+  switcher.total = 0;
+  switcher.active = 0;
+  switcher.selectedConversation = false;
+  $("switcher-list").replaceChildren();
+  if (target?.isConnected && !target.hidden && !target.disabled) target.focus();
+};
+$("switcher-input").oninput = () => renderSwitcher();
+$("switcher-list").onclick = (event) => {
+  const row = event.target.closest?.("button.switcher-item");
+  if (!row) return;
+  confirmSwitcher(Number(row.dataset.index));
+};
+$("switcher-dialog").addEventListener("keydown", (event) => {
+  const key = event.key.toLowerCase();
+  const ctrlOnly =
+    event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+  if (event.key === "ArrowDown" || (ctrlOnly && key === "n")) {
+    event.preventDefault();
+    stepSwitcher(1);
+  } else if (event.key === "ArrowUp" || (ctrlOnly && key === "p")) {
+    event.preventDefault();
+    stepSwitcher(-1);
+  } else if (event.key === "Tab") {
+    event.preventDefault();
+    stepSwitcher(event.shiftKey ? -1 : 1);
+  } else if (event.key === "PageDown") {
+    event.preventDefault();
+    stepSwitcher(5, { clamp: true });
+  } else if (event.key === "PageUp") {
+    event.preventDefault();
+    stepSwitcher(-5, { clamp: true });
+  } else if (
+    (event.key === "Enter" && !event.isComposing) ||
+    (ctrlOnly && key === "j")
+  ) {
+    event.preventDefault();
+    confirmSwitcher();
+  } else if (event.key === "Escape" || (ctrlOnly && key === "g")) {
+    event.preventDefault();
+    $("switcher-dialog").close();
   }
 });
 
@@ -3244,7 +3488,10 @@ function stashDraft() {
 async function select(id) {
   stashDraft();
   stopFullHistory();
-  if (id !== selected) closeFind();
+  if (id !== selected) {
+    if (selected) previousSelected = selected;
+    closeFind();
+  }
   selected = id;
   composing = false;
   selectedFiles = draftFiles.get(id) || [];
@@ -3271,6 +3518,7 @@ function deselect() {
   stopFullHistory();
   closeFind();
   closeMentionSuggestions();
+  if (selected) previousSelected = selected;
   selected = "";
   composing = false;
   syncTypingIndicator();
@@ -3905,6 +4153,7 @@ function clearPrivateUI() {
   renderedAttachmentsKey = "";
   statusSignature = "";
   selected = "";
+  previousSelected = "";
   composing = false;
   cursor = conversationCursor = outboxCursor = historyCursor = 0;
   typingUntil = 0;

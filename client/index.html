@@ -328,6 +328,7 @@
               id="search"
               type="search"
               placeholder="Search conversations"
+              title="Filter conversations (Ctrl+K to jump)"
               autocomplete="off"
             />
           </label>
@@ -348,7 +349,10 @@
         <div id="empty" class="empty">
           <svg class="logo"><use href="#i-logo" /></svg>
           <h2>Select a conversation</h2>
-          <p>Choose a conversation to read or reply.</p>
+          <p>
+            Choose a conversation to read or reply, or press
+            <kbd>Ctrl+K</kbd> to jump to one.
+          </p>
         </div>
 
         <section id="new-chat" class="thread" hidden>
@@ -849,6 +853,47 @@
         </div>
         <p id="add-people-status" class="hint" role="status"></p>
       </section>
+    </dialog>
+
+    <dialog
+      id="switcher-dialog"
+      class="dialog switcher-dialog"
+      aria-label="Switch conversation"
+    >
+      <div class="switcher-search">
+        <svg aria-hidden="true"><use href="#i-search" /></svg>
+        <input
+          id="switcher-input"
+          type="text"
+          enterkeyhint="go"
+          placeholder="Jump to conversation…"
+          autocomplete="off"
+          spellcheck="false"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls="switcher-list"
+          aria-label="Jump to conversation"
+        />
+        <span
+          id="switcher-count"
+          class="switcher-count"
+          aria-live="polite"
+        ></span>
+      </div>
+      <div
+        id="switcher-list"
+        class="switcher-list"
+        role="listbox"
+        aria-label="Conversations"
+      ></div>
+      <div class="switcher-footer" aria-hidden="true">
+        <span
+          ><kbd>↑</kbd><kbd>↓</kbd> or <kbd>Ctrl+N</kbd>/<kbd>P</kbd> move</span
+        >
+        <span><kbd>Enter</kbd> open</span>
+        <span><kbd>Esc</kbd> or <kbd>Ctrl+G</kbd> close</span>
+      </div>
     </dialog>
 
     <dialog id="history-dialog" class="dialog">
