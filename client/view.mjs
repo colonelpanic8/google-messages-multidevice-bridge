@@ -462,7 +462,7 @@ export function rowHeightEstimate(row) {
   if (row.kind === "divider") return 42;
   const message = row.kind === "message" ? row.message : null;
   const hasMedia = message?.attachments?.some((attachment) => {
-    const type = (attachment.mime_type || "").toLowerCase();
+    const type = (attachment.mime || attachment.mime_type || "").toLowerCase();
     return type.startsWith("image/") || type.startsWith("video/");
   });
   let height = hasMedia ? 240 : 56;
@@ -488,6 +488,182 @@ export function slidingRows(rows, view) {
   return moves;
 }
 
+const FUZZY_SEPARATOR = /[\s\-_./(),:+@]/;
+
+function isSubsequence(lower, needle) {
+  let i = 0;
+  for (let j = 0; j < lower.length && i < needle.length; j++) {
+    if (lower[j] === needle[i]) i++;
+  }
+  return i === needle.length;
+}
+
+function greedyFuzzyScore(source, lower, needle) {
+  const positions = [];
+  let score = 0;
+  let prev = -1;
+  let i = 0;
+  for (let j = 0; j < lower.length && i < needle.length; j++) {
+    if (lower[j] !== needle[i]) continue;
+    positions.push(j);
+    if (prev >= 0) {
+      score += j === prev + 1 ? 15 : -3 - (j - prev - 1);
+    } else {
+      score -= j * 0.5;
+    }
+    if (j === 0) score += 20;
+    else if (FUZZY_SEPARATOR.test(source[j - 1])) score += 16;
+    prev = j;
+    i++;
+  }
+  if (i !== needle.length) return null;
+  if (positions.length === lower.length) score += 40;
+  else if (positions[positions.length - 1] - positions[0] === needle.length - 1)
+    score += 10;
+  score -= lower.length * 0.02;
+  return { score, positions };
+}
+
+// Scores a case-insensitive fuzzy subsequence match of query within text,
+// favoring word starts, consecutive runs, and tighter matches.
+export function fuzzyScore(text, query) {
+  let source = String(text || "");
+  const needle = String(query || "")
+    .trim()
+    .toLowerCase();
+  if (!needle) return { score: 0, positions: [] };
+  if (!source) return null;
+  const lower = source.toLowerCase();
+  if (lower.length !== source.length) source = lower;
+  if (needle.length > lower.length || !isSubsequence(lower, needle))
+    return null;
+  const n = needle.length;
+  const m = lower.length;
+  if (n > 64 || m > 512) return greedyFuzzyScore(source, lower, needle);
+
+  const bonus = new Float64Array(m);
+  for (let j = 0; j < m; j++) {
+    if (j === 0) bonus[j] = 20;
+    else if (FUZZY_SEPARATOR.test(source[j - 1])) bonus[j] = 16;
+    else if (
+      source[j - 1] === lower[j - 1] &&
+      source[j] !== lower[j] &&
+      lower[j - 1] !== lower[j - 1].toUpperCase()
+    )
+      bonus[j] = 12;
+  }
+
+  const D = new Float64Array(n * m).fill(-Infinity);
+  const P = new Int16Array(n * m).fill(-1);
+
+  for (let j = 0; j < m; j++) {
+    if (lower[j] === needle[0]) D[j] = bonus[j] - j * 0.5;
+  }
+
+  for (let i = 1; i < n; i++) {
+    const prevRow = (i - 1) * m;
+    const row = i * m;
+    let bestGap = -Infinity;
+    let bestGapJ = -1;
+    for (let j = i; j < m; j++) {
+      if (j >= 2) {
+        const candidate = D[prevRow + j - 2];
+        if (candidate !== -Infinity) {
+          const gapStart = candidate - 4;
+          if (gapStart > bestGap) {
+            bestGap = gapStart;
+            bestGapJ = j - 2;
+          }
+        }
+      }
+      if (lower[j] === needle[i]) {
+        let best = -Infinity;
+        let bestPrev = -1;
+        const consecutive = D[prevRow + j - 1];
+        if (consecutive !== -Infinity) {
+          best = consecutive + 15 + bonus[j] * 0.5;
+          bestPrev = j - 1;
+        }
+        if (bestGap !== -Infinity) {
+          const gapped = bestGap + bonus[j];
+          if (gapped > best) {
+            best = gapped;
+            bestPrev = bestGapJ;
+          }
+        }
+        D[row + j] = best;
+        P[row + j] = bestPrev;
+      }
+      if (bestGap !== -Infinity) bestGap -= 1;
+    }
+  }
+
+  const lastRow = (n - 1) * m;
+  let bestScore = -Infinity;
+  let endJ = -1;
+  for (let j = n - 1; j < m; j++) {
+    if (D[lastRow + j] > bestScore) {
+      bestScore = D[lastRow + j];
+      endJ = j;
+    }
+  }
+  if (endJ < 0) return null;
+
+  const positions = new Array(n);
+  let cur = endJ;
+  for (let i = n - 1; i >= 0; i--) {
+    positions[i] = cur;
+    cur = P[i * m + cur];
+  }
+
+  let score = bestScore;
+  if (n === m) score += 40;
+  else if (positions[n - 1] - positions[0] === n - 1) score += 10;
+  score -= m * 0.02;
+  return { score, positions };
+}
+
+function fuzzyScoreDigits(address, digitIndices, digits, needleDigits) {
+  if (!digits || !needleDigits) return null;
+  const hit = fuzzyScore(digits, needleDigits);
+  if (!hit) return null;
+  return {
+    score: hit.score,
+    positions: hit.positions.map((index) => digitIndices[index]),
+  };
+}
+
+// Splits text into runs, flagging characters at the given 0-based indices.
+export function highlightPositions(text, positions) {
+  const source = String(text || "");
+  if (!source) return [];
+  if (!positions?.length) return [{ text: source }];
+  const sorted = [...new Set(positions)]
+    .filter((index) => index >= 0 && index < source.length)
+    .sort((a, b) => a - b);
+  if (!sorted.length) return [{ text: source }];
+  const runs = [];
+  let cursor = 0;
+  let start = sorted[0];
+  let end = start + 1;
+  for (let i = 1; i <= sorted.length; i++) {
+    const pos = sorted[i];
+    if (pos === end) {
+      end++;
+      continue;
+    }
+    if (start > cursor) runs.push({ text: source.slice(cursor, start) });
+    runs.push({ text: source.slice(start, end), match: true });
+    cursor = end;
+    if (i < sorted.length) {
+      start = pos;
+      end = pos + 1;
+    }
+  }
+  if (cursor < source.length) runs.push({ text: source.slice(cursor) });
+  return runs;
+}
+
 const searchCache = new WeakMap();
 function conversationSearch(conversation) {
   let cached = searchCache.get(conversation);
@@ -497,13 +673,55 @@ function conversationSearch(conversation) {
     cached.participants === conversation.participants
   )
     return cached;
+  const label = displayName(conversation);
+  const labelLower = label.toLowerCase();
+  const participantNames = [];
+  const participantAddresses = [];
+  const seenNames = new Set([labelLower]);
+  const seenAddresses = new Set();
+  for (const participant of others(conversation)) {
+    const pName = (participant.name || "").trim();
+    if (pName) {
+      const pLower = pName.toLowerCase();
+      if (!seenNames.has(pLower)) {
+        seenNames.add(pLower);
+        participantNames.push(pName);
+      }
+    }
+    const address = (participant.address || "").trim();
+    if (address) {
+      const addrLower = address.toLowerCase();
+      if (!seenAddresses.has(addrLower)) {
+        seenAddresses.add(addrLower);
+        const digitIndices = [];
+        let digits = "";
+        for (let i = 0; i < address.length; i++) {
+          const ch = address[i];
+          if (ch >= "0" && ch <= "9") {
+            digitIndices.push(i);
+            digits += ch;
+          }
+        }
+        const prefix = pName && pName !== address ? `${pName} · ` : "";
+        participantAddresses.push({
+          address,
+          lower: addrLower,
+          digits,
+          digitIndices,
+          label: prefix + address,
+          offset: prefix.length,
+        });
+      }
+    }
+  }
   cached = {
     name: conversation.name,
     participants: conversation.participants,
-    nameLower: displayName(conversation).toLowerCase(),
-    addressesLower: others(conversation)
-      .map((participant) => (participant.address || "").toLowerCase())
-      .filter(Boolean),
+    displayName: label,
+    nameLower: labelLower,
+    addressesLower: participantAddresses.map((entry) => entry.lower),
+    participantNames,
+    participantAddresses,
   };
   searchCache.set(conversation, cached);
   return cached;
@@ -517,6 +735,195 @@ export function filterConversations(conversations, query) {
     if (entry.nameLower.includes(needle)) return true;
     return entry.addressesLower.some((address) => address.includes(needle));
   });
+}
+
+// Fuzzy, orderless conversation search for the completing-read switcher.
+// An empty query puts the previously opened conversation first and moves the
+// current conversation to the end so switching to another thread is one key.
+export function fuzzyMatchConversations(
+  conversations,
+  query,
+  { currentID = "", previousID = "", limit = Infinity } = {},
+) {
+  const list = conversations || EMPTY_ARRAY;
+  const trimmed = (query || "").trim();
+  if (!trimmed) {
+    let previous = null;
+    let current = null;
+    const rest = [];
+    for (const conversation of list) {
+      if (currentID && conversation.id === currentID) current = conversation;
+      else if (previousID && conversation.id === previousID)
+        previous = conversation;
+      else rest.push(conversation);
+    }
+    const ordered = [];
+    if (previous)
+      ordered.push({
+        conversation: previous,
+        score: 0,
+        nameMatches: EMPTY_ARRAY,
+        detail: "",
+        detailMatches: EMPTY_ARRAY,
+        tag: "Previous",
+      });
+    for (const conversation of rest) {
+      if (ordered.length >= limit) return ordered;
+      ordered.push({
+        conversation,
+        score: 0,
+        nameMatches: EMPTY_ARRAY,
+        detail: "",
+        detailMatches: EMPTY_ARRAY,
+        tag: "",
+      });
+    }
+    if (current && ordered.length < limit)
+      ordered.push({
+        conversation: current,
+        score: 0,
+        nameMatches: EMPTY_ARRAY,
+        detail: "",
+        detailMatches: EMPTY_ARRAY,
+        tag: "Current",
+      });
+    return ordered;
+  }
+
+  const tokens = trimmed.toLowerCase().split(/\s+/);
+  const fullLower = trimmed.toLowerCase();
+  const ranked = [];
+
+  for (let index = 0; index < list.length; index++) {
+    const conversation = list[index];
+    const entry = conversationSearch(conversation);
+    const namePositions = [];
+    const detailHits = new Map();
+    let totalScore = 0;
+    let matchedAll = true;
+
+    for (const token of tokens) {
+      let bestFieldScore = -Infinity;
+      let bestKind = "";
+      let bestPositions = null;
+      let bestDetailLabel = "";
+
+      const nameHit = fuzzyScore(entry.displayName, token);
+      if (nameHit) {
+        bestFieldScore = nameHit.score + 30;
+        bestKind = "name";
+        bestPositions = nameHit.positions;
+      }
+
+      for (const pName of entry.participantNames) {
+        const hit = fuzzyScore(pName, token);
+        if (hit && hit.score + 10 > bestFieldScore) {
+          bestFieldScore = hit.score + 10;
+          bestKind = "detail";
+          bestPositions = hit.positions;
+          bestDetailLabel = pName;
+        }
+      }
+
+      const tokenDigits = /^[+\d().\s-]+$/.test(token) ? digitsOf(token) : "";
+      for (const addr of entry.participantAddresses) {
+        let hit = fuzzyScore(addr.address, token);
+        if (tokenDigits) {
+          const digitHit = fuzzyScoreDigits(
+            addr.address,
+            addr.digitIndices,
+            addr.digits,
+            tokenDigits,
+          );
+          if (digitHit && (!hit || digitHit.score > hit.score)) hit = digitHit;
+        }
+        const isDisplayName = addr.label === entry.displayName;
+        const fieldScore = hit
+          ? hit.score + (isDisplayName ? 30 : 0)
+          : -Infinity;
+        if (hit && fieldScore > bestFieldScore) {
+          bestFieldScore = fieldScore;
+          bestKind = isDisplayName ? "name" : "detail";
+          bestPositions = addr.offset
+            ? hit.positions.map((pos) => pos + addr.offset)
+            : hit.positions;
+          bestDetailLabel = addr.label;
+        }
+      }
+
+      if (!bestKind) {
+        matchedAll = false;
+        break;
+      }
+      totalScore += bestFieldScore;
+      if (bestKind === "name") {
+        for (const pos of bestPositions) namePositions.push(pos);
+      } else {
+        let existing = detailHits.get(bestDetailLabel);
+        if (!existing) {
+          existing = {
+            label: bestDetailLabel,
+            score: 0,
+            positions: [],
+          };
+          detailHits.set(bestDetailLabel, existing);
+        }
+        existing.score += bestFieldScore;
+        for (const pos of bestPositions) existing.positions.push(pos);
+      }
+    }
+
+    if (!matchedAll) continue;
+
+    if (tokens.length > 1) {
+      const fullHit = fuzzyScore(entry.displayName, fullLower);
+      if (fullHit) totalScore += 20;
+    }
+
+    // Gentle recency tiebreaker so active threads surface ahead of dormant
+    // ones when match quality is otherwise indistinguishable.
+    const recencyBonus = Math.max(0, 4 - index * 0.05);
+    totalScore += recencyBonus;
+
+    let detail = "";
+    let detailMatches = EMPTY_ARRAY;
+    if (detailHits.size) {
+      let bestDetail = null;
+      for (const hit of detailHits.values()) {
+        if (!bestDetail || hit.score > bestDetail.score) bestDetail = hit;
+      }
+      detail = bestDetail.label;
+      detailMatches = bestDetail.positions;
+    }
+
+    ranked.push({
+      conversation,
+      score: totalScore,
+      nameMatches: namePositions,
+      detail,
+      detailMatches,
+      tag: currentID && conversation.id === currentID ? "Current" : "",
+      index,
+    });
+  }
+
+  ranked.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.index - b.index ||
+      compareStrings(b.conversation.id, a.conversation.id),
+  );
+  const sliced = Number.isFinite(limit) ? ranked.slice(0, limit) : ranked;
+  return sliced.map(
+    ({ conversation, score, nameMatches, detail, detailMatches, tag }) => ({
+      conversation,
+      score,
+      nameMatches,
+      detail,
+      detailMatches,
+      tag,
+    }),
+  );
 }
 
 // A conversation-kind outbox row only matters to the new chat flow. A send is
@@ -612,6 +1019,60 @@ export function layoutThread(messages, outbox, options = {}) {
       !after || after.kind === "divider" || after.sender !== row.sender;
   }
   return rows;
+}
+
+// O(1) append for a newly arrived message strictly after the tail row.
+// Returns null when the message belongs earlier and needs a full layout.
+export function appendThreadMessage(rows, message, now = new Date()) {
+  const item = {
+    kind: "message",
+    key: `m:${message.id}`,
+    time: messageTime(message),
+    sender:
+      message.direction === "outgoing"
+        ? "me"
+        : message.direction === "system"
+          ? "system"
+          : `p:${message.sender_id || ""}`,
+    direction: message.direction,
+    message,
+    first: true,
+    last: true,
+  };
+  const last = rows.length ? rows[rows.length - 1] : null;
+  if (last) {
+    if (last.kind === "divider") return null;
+    if (
+      item.time < last.time ||
+      (item.time === last.time && compareStrings(last.key, item.key) >= 0)
+    )
+      return null;
+  }
+  const date = new Date(item.time);
+  const lastDate = last ? new Date(last.time) : null;
+  const needDivider =
+    !last ||
+    item.time - last.time > GROUP_GAP ||
+    date.getFullYear() !== lastDate.getFullYear() ||
+    date.getMonth() !== lastDate.getMonth() ||
+    date.getDate() !== lastDate.getDate();
+  const added = [];
+  let updatedPrev = null;
+  if (needDivider) {
+    added.push({
+      kind: "divider",
+      key: `d:${item.key}`,
+      label: `${dayLabel(date, now)} • ${clockTime(date)}`,
+    });
+  } else if (last.sender === item.sender) {
+    item.first = false;
+    if (last.last) {
+      last.last = false;
+      updatedPrev = last;
+    }
+  }
+  added.push(item);
+  return { added, updatedPrev };
 }
 
 const URL_PATTERN = /\b(?:https?:\/\/|www\.)[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi;

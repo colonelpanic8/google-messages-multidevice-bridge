@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  appendThreadMessage,
   clockTime,
   dayLabel,
   dividerLabel,
@@ -841,8 +842,36 @@ test("rowHeightEstimate distinguishes dividers, text, replies, and media", () =>
     message: {
       reply_to: "m1",
       reactions: [{ emoji: "👍" }],
-      attachments: [{ mime_type: "image/jpeg" }],
+      attachments: [{ mime: "image/jpeg" }],
     },
   });
   assert.ok(media > plain + 200);
+});
+
+test("appendThreadMessage matches full layoutThread for newer messages", () => {
+  const m1 = { id: "1", direction: "outgoing", time: at(1), text: "first" };
+  const m2 = { id: "2", direction: "outgoing", time: at(2), text: "second" };
+  const m3 = {
+    id: "3",
+    direction: "incoming",
+    sender_id: "p1",
+    time: at(20),
+    text: "later",
+  };
+  const rows = layoutThread([m1], [], { now });
+  const step1 = appendThreadMessage(rows, m2, now);
+  assert.equal(step1.updatedPrev?.key, "m:1");
+  rows.push(...step1.added);
+  const step2 = appendThreadMessage(rows, m3, now);
+  assert.equal(step2.updatedPrev, null);
+  rows.push(...step2.added);
+  assert.deepEqual(rows, layoutThread([m1, m2, m3], [], { now }));
+  // Out-of-order message falls back to full layout.
+  const older = {
+    id: "0",
+    direction: "outgoing",
+    time: at(0),
+    text: "earlier",
+  };
+  assert.equal(appendThreadMessage(rows, older, now), null);
 });

@@ -15,6 +15,7 @@ import {
   validateAttachments,
 } from "/stream.mjs";
 import {
+  appendThreadMessage,
   avatarColor,
   clockTime,
   composeHint,
@@ -224,25 +225,51 @@ function notice(message) {
 let composeExpanded = false;
 let composeSingleLineChars = 0;
 let composeCapped = false;
+let composeLastLen = 0;
+let composeGrowFrame;
 function updateComposeSingleLineChars() {
   const width = $("text").clientWidth;
   // 14px is a conservative upper bound for 15px proportional ASCII glyphs, so
   // single-line ASCII drafts within this budget cannot wrap and need no DOM write.
   composeSingleLineChars = width > 64 ? Math.floor((width - 48) / 14) : 0;
 }
-function autogrow(value = $("text").value) {
-  if (
-    !composeExpanded &&
-    composeSingleLineChars > 0 &&
-    value.length <= composeSingleLineChars &&
-    !value.includes("\n") &&
-    !/[^\x20-\x7e]/.test(value)
-  )
-    return;
+function flushAutogrow(value) {
   const next = value ? `${value} ` : " ";
   const mirror = $("compose-size");
   if (mirror.textContent !== next) mirror.textContent = next;
   composeExpanded = value.length > 0;
+  composeLastLen = value.length;
+}
+function autogrow(value = $("text").value) {
+  const singleLineFast =
+    composeSingleLineChars > 0 &&
+    value.length <= composeSingleLineChars &&
+    !value.includes("\n") &&
+    !/[^\x20-\x7e]/.test(value);
+  if (singleLineFast) {
+    if (composeGrowFrame) {
+      cancelAnimationFrame(composeGrowFrame);
+      composeGrowFrame = undefined;
+    }
+    if (composeExpanded) {
+      const mirror = $("compose-size");
+      if (mirror.textContent !== " ") mirror.textContent = " ";
+      composeExpanded = false;
+    }
+    composeLastLen = value.length;
+    return;
+  }
+  // Already at max-height with a scrollbar and only growing: height cannot change.
+  if (composeCapped && composeExpanded && value.length >= composeLastLen) {
+    composeLastLen = value.length;
+    return;
+  }
+  composeLastLen = value.length;
+  if (composeGrowFrame) return;
+  composeGrowFrame = requestAnimationFrame(() => {
+    composeGrowFrame = undefined;
+    flushAutogrow($("text").value);
+  });
 }
 // Only a draft past the height cap may scroll; rounding elsewhere must not show a scrollbar.
 new ResizeObserver(([{ target }]) => {
@@ -470,9 +497,15 @@ function applyStatus(next) {
   if (previous.state) notifyOutage(previous.outage, status.outage);
   providerState = status.state || "offline";
   currentSessionEpoch = status.session_epoch || 0;
-  invalidate("status", "compose");
-  if (previousState !== providerState) invalidate("thread");
-  scheduleReadReceipt();
+  invalidate("status");
+  if (
+    previousState !== providerState ||
+    previousEpoch !== currentSessionEpoch
+  ) {
+    invalidate("compose");
+    if (previousState !== providerState) invalidate("thread");
+    scheduleReadReceipt();
+  }
   if (previousEpoch && currentSessionEpoch !== previousEpoch)
     void loadAll().catch((error) => notice(error.message));
 }
@@ -544,6 +577,38 @@ function applyEvent(event) {
           const quoters = entry.layout.replyRefs.get(event.entity_id);
           if (quoters)
             for (const quoterKey of quoters) entry.dirtyKeys.add(quoterKey);
+        } else if (
+          !previous &&
+          entry.layout &&
+          entry.layout.day === new Date().toDateString() &&
+          entry.layout.outboxVersion ===
+            outboxVersionFor(data.conversation_id) &&
+          !outbox.size
+        ) {
+          const appended = appendThreadMessage(entry.layout.rows, data);
+          if (appended) {
+            for (const row of appended.added) {
+              const index = entry.layout.rows.length;
+              entry.layout.rows.push(row);
+              entry.layout.byKey.set(row.key, row);
+              entry.layout.indexByKey.set(row.key, index);
+              if (row.kind === "message" && row.message.reply_to)
+                addReplyRef(
+                  entry.layout.replyRefs,
+                  row.message.reply_to,
+                  row.key,
+                );
+            }
+            if (appended.updatedPrev) {
+              entry.rowHeights?.delete(appended.updatedPrev.key);
+              (entry.dirtyKeys ??= new Set()).add(appended.updatedPrev.key);
+            }
+            buildThreadOffsets(entry);
+            if (data.conversation_id === selected) renderedLayout = undefined;
+          } else {
+            entry.layout = undefined;
+            entry.dirtyKeys?.clear();
+          }
         } else {
           entry.layout = undefined;
           entry.dirtyKeys?.clear();
@@ -640,13 +705,15 @@ async function stream(currentGeneration) {
 
 // --- Conversation list ------------------------------------------------------
 
-const LIST_OVERSCAN = 12;
+const LIST_OVERSCAN = 6;
 const listNodes = new Map();
+const listNodePool = [];
 const seenListIDs = new Set();
 const listTopSpacer = el("div", undefined, "list-spacer");
 const listBottomSpacer = el("div", undefined, "list-spacer");
 let listItems = [];
 let listRowHeight = 68;
+let listRowHeightMeasured = false;
 let listWindowStart = 0,
   listWindowEnd = 0;
 let listScrollFrame;
@@ -668,6 +735,7 @@ $("conversations").addEventListener(
 );
 if (typeof ResizeObserver === "function")
   new ResizeObserver(() => {
+    listRowHeightMeasured = false;
     if (listItems.length) mountListWindow();
   }).observe($("conversations"));
 function buildConversationNode(conversation) {
@@ -715,11 +783,13 @@ function conversationSignature(conversation, day) {
 function syncConversationEntry(conversation, day, now, freshNodes) {
   let entry = listNodes.get(conversation.id);
   if (!entry) {
-    entry = {
+    entry = listNodePool.pop() || {
       node: buildConversationNode(conversation),
       signature: "",
       avatarKey: "",
     };
+    entry.node.dataset.id = conversation.id;
+    entry.signature = "";
     listNodes.set(conversation.id, entry);
     if (freshNodes && !seenListIDs.has(conversation.id))
       freshNodes.push(entry.node);
@@ -808,18 +878,19 @@ function mountListWindow({
   }
 
   const mounted = new Set();
-  const visible = [];
-  for (let i = win.start; i < win.end; i++) {
-    const conversation = listItems[i];
-    mounted.add(conversation.id);
-    visible.push(syncConversationEntry(conversation, day, now, freshNodes));
-  }
+  for (let i = win.start; i < win.end; i++) mounted.add(listItems[i].id);
+  // Release leaving nodes into the pool BEFORE mounting entering rows so
+  // scrolling reuses existing DOM elements instead of allocating new ones.
   for (const [id, entry] of listNodes) {
     if (!mounted.has(id)) {
       entry.node.remove();
       listNodes.delete(id);
+      if (listNodePool.length < 64) listNodePool.push(entry);
     }
   }
+  const visible = [];
+  for (let i = win.start; i < win.end; i++)
+    visible.push(syncConversationEntry(listItems[i], day, now, freshNodes));
   const desired = [];
   if (win.top > 0) {
     listTopSpacer.style.height = `${win.top}px`;
@@ -834,13 +905,18 @@ function mountListWindow({
   listWindowStart = win.start;
   listWindowEnd = win.end;
 
-  const measured = visible[0]?.offsetHeight;
-  if (measured > 0 && Math.abs(measured - listRowHeight) >= 1) {
-    listRowHeight = measured;
-    if (win.start > 0)
-      listTopSpacer.style.height = `${win.start * listRowHeight}px`;
-    if (win.end < total)
-      listBottomSpacer.style.height = `${(total - win.end) * listRowHeight}px`;
+  if (!listRowHeightMeasured) {
+    const measured = visible[0]?.offsetHeight;
+    if (measured > 0) {
+      listRowHeightMeasured = true;
+      if (Math.abs(measured - listRowHeight) >= 1) {
+        listRowHeight = measured;
+        if (win.start > 0)
+          listTopSpacer.style.height = `${win.start * listRowHeight}px`;
+        if (win.end < total)
+          listBottomSpacer.style.height = `${(total - win.end) * listRowHeight}px`;
+      }
+    }
   }
   if (placed?.size) slideRows(placed, container);
 }
@@ -848,10 +924,10 @@ function renderList() {
   const query = $("search").value;
   const now = new Date();
   const day = now.toDateString();
+  const hadDataChange = listStructureDirty || dirtyConversations.size > 0;
   if (
     listRendered &&
-    !listStructureDirty &&
-    !dirtyConversations.size &&
+    !hadDataChange &&
     query === lastListQuery &&
     day === listRenderedDay
   ) {
@@ -883,7 +959,17 @@ function renderList() {
   }
   const queryChanged = query !== lastListQuery;
   const fullReplace = listStructureDirty || queryChanged;
-  const items = filterConversations(conversationOrder, query);
+  const prevNeedle = lastListQuery.trim().toLowerCase();
+  const nextNeedle = query.trim().toLowerCase();
+  const canNarrow =
+    !hadDataChange &&
+    listRendered &&
+    prevNeedle &&
+    nextNeedle.startsWith(prevNeedle);
+  const items = filterConversations(
+    canNarrow ? listItems : conversationOrder,
+    query,
+  );
   const container = $("conversations");
   listItems = items;
   container.dataset.count = String(items.length);
@@ -893,10 +979,14 @@ function renderList() {
   listStructureDirty = false;
   renderedSelected = selected;
   listRenderedDay = day;
-  reportUnread();
+  if (hadDataChange || !listRendered) reportUnread();
   lastListQuery = query;
 
   if (!items.length) {
+    for (const entry of listNodes.values()) {
+      entry.node.remove();
+      if (listNodePool.length < 64) listNodePool.push(entry);
+    }
     listNodes.clear();
     listWindowStart = 0;
     listWindowEnd = 0;
@@ -909,7 +999,8 @@ function renderList() {
         "list-empty",
       ),
     );
-    for (const id of conversations.keys()) seenListIDs.add(id);
+    if (hadDataChange || !listRendered)
+      for (const id of conversations.keys()) seenListIDs.add(id);
     listRendered = true;
     return;
   }
@@ -922,7 +1013,8 @@ function renderList() {
     now,
     day,
   });
-  for (const id of conversations.keys()) seenListIDs.add(id);
+  if (hadDataChange || !listRendered)
+    for (const id of conversations.keys()) seenListIDs.add(id);
   if (freshNodes?.length) for (const node of freshNodes) animateIn(node);
   listRendered = true;
 }
@@ -1046,6 +1138,7 @@ function renderAttachment(message, index, readOnly) {
     const img = el("img", undefined, "preview");
     img.alt = attachment.name || "Image attachment";
     img.loading = "lazy";
+    img.decoding = "async";
     img.dataset.attachmentId = attachment.id;
     img.dataset.mime = attachment.mime;
     rowData.set(img, { message, index, readOnly });
@@ -1613,7 +1706,8 @@ function buildOutboxRow(row, conversation) {
 
 const ROW_GAP = 2;
 const ROW_FIRST_MARGIN = 8;
-const THREAD_OVERSCAN_PX = 900;
+const THREAD_OVERSCAN_PX = 450;
+const EMPTY_OUTBOX = Object.freeze([]);
 const threadNodes = new Map();
 const threadTopSpacer = el("div", undefined, "thread-spacer");
 const threadBottomSpacer = el("div", undefined, "thread-spacer");
@@ -1623,7 +1717,8 @@ let threadWindowStart = 0,
   threadWindowLayout,
   threadScrollFrame,
   threadRenderState,
-  threadLastWidth = 0;
+  threadLastWidth = 0,
+  suppressThreadScroll = false;
 let threadHeaderConversation,
   threadHeaderSignature,
   threadContextConversation,
@@ -1639,6 +1734,10 @@ let bulkRows = false;
 $("messages").addEventListener(
   "scroll",
   () => {
+    if (suppressThreadScroll) {
+      suppressThreadScroll = false;
+      return;
+    }
     if (threadScrollFrame || !threadRenderState) return;
     threadScrollFrame = requestAnimationFrame(() => {
       threadScrollFrame = undefined;
@@ -1814,32 +1913,45 @@ function mountThreadWindow({
   threadWindowEnd = win.end;
   threadWindowLayout = entry.layout;
 
-  // Batch-measure actual heights of mounted rows so scroll positions stay exact.
+  // Batch-measure ONLY rows not yet in entry.rowHeights so scrolling over
+  // already-measured history triggers zero forced synchronous layouts.
   let aboveDelta = 0;
   let anyChanged = false;
-  const viewportTopInRows = Math.max(0, container.scrollTop - olderHeight);
-  for (const { index, row, node } of sliceRows) {
-    const measured = node.offsetHeight;
-    if (measured <= 0) continue;
-    const stride = rowStride(row, measured);
-    const prev = entry.rowHeights.get(row.key) ?? rowHeightEstimate(row);
-    if (Math.abs(stride - prev) >= 1) {
+  let unmeasured = null;
+  for (const item of sliceRows) {
+    if (!entry.rowHeights.has(item.row.key)) (unmeasured ??= []).push(item);
+  }
+  if (unmeasured) {
+    const viewportTopInRows = Math.max(0, container.scrollTop - olderHeight);
+    for (const { index, row, node } of unmeasured) {
+      const measured = node.offsetHeight;
+      if (measured <= 0) continue;
+      const stride = rowStride(row, measured);
+      const prev = rowHeightEstimate(row);
       entry.rowHeights.set(row.key, stride);
-      anyChanged = true;
-      if (!atBottom && entry.offsets[index] < viewportTopInRows)
-        aboveDelta += stride - prev;
+      if (Math.abs(stride - prev) >= 1) {
+        anyChanged = true;
+        if (!atBottom && entry.offsets[index] < viewportTopInRows)
+          aboveDelta += stride - prev;
+      }
     }
   }
+  const setThreadScrollTop = (nextTop) => {
+    const prevTop = container.scrollTop;
+    container.scrollTop = nextTop;
+    if (container.scrollTop !== prevTop) suppressThreadScroll = true;
+  };
   if (anyChanged) {
     buildThreadOffsets(entry);
     if (win.start > 0)
       threadTopSpacer.style.height = `${Math.max(0, entry.offsets[win.start] - ROW_GAP)}px`;
     if (win.end < rows.length)
       threadBottomSpacer.style.height = `${Math.max(0, entry.totalHeight - entry.offsets[win.end] - ROW_GAP)}px`;
-    if (atBottom) container.scrollTop = container.scrollHeight;
-    else if (aboveDelta !== 0) container.scrollTop += aboveDelta;
+    if (atBottom) setThreadScrollTop(container.scrollHeight);
+    else if (aboveDelta !== 0)
+      setThreadScrollTop(container.scrollTop + aboveDelta);
   } else if (atBottom) {
-    container.scrollTop = container.scrollHeight;
+    setThreadScrollTop(container.scrollHeight);
   }
 }
 function rowSignature(row, conversation, pending) {
@@ -1917,7 +2029,7 @@ function renderThread() {
   ) {
     const rows = layoutThread(
       entry.messages.values(),
-      threadOutbox([...outbox.values()], selected),
+      outbox.size ? threadOutbox([...outbox.values()], selected) : EMPTY_OUTBOX,
       { now },
     );
     const byKey = new Map();
@@ -2119,7 +2231,7 @@ function renderThreadStatus() {
     importState?.state === "active" || importState?.state === "waiting";
   const empty =
     !entry.messages.size &&
-    !threadOutbox([...outbox.values()], selected).length;
+    (!outbox.size || !threadOutbox([...outbox.values()], selected).length);
   if (empty)
     rowsNode.replaceChildren(
       !entry.fetched || arriving
@@ -2687,7 +2799,8 @@ function renderAbout() {
 }
 const DROP_WARNING_MS = 60 * 60 * 1000;
 function renderStatus() {
-  renderAbout();
+  const settingsOpen = $("settings-dialog").open;
+  if (settingsOpen) renderAbout();
   if (status.network === "whatsapp") {
     $("add-people-hint").textContent =
       "Adding people creates a new group with the combined recipients.";
@@ -2697,16 +2810,18 @@ function renderStatus() {
     document.title = status.network === "whatsapp" ? "WhatsApp" : "Messages";
 
   const state = providerState.replaceAll("_", " ");
-  $("status").textContent = token ? state : "Locked";
-  $("provider-detail").textContent = status.detail || "";
-  renderConnectionEvents();
-  const report = token ? phoneReport(status.phone_report) : "";
-  $("phone-report").hidden = !report;
-  $("phone-report").textContent = report;
   const sync = syncSummary(status);
-  $("sync-status").textContent = token
-    ? [...sync.lines, sync.warning].filter(Boolean).join(" ")
-    : "";
+  if (settingsOpen) {
+    $("status").textContent = token ? state : "Locked";
+    $("provider-detail").textContent = status.detail || "";
+    renderConnectionEvents();
+    const report = token ? phoneReport(status.phone_report) : "";
+    $("phone-report").hidden = !report;
+    $("phone-report").textContent = report;
+    $("sync-status").textContent = token
+      ? [...sync.lines, sync.warning].filter(Boolean).join(" ")
+      : "";
+  }
   const previousCount =
     (status.previous_session_conversations || 0) +
     (status.previous_session_messages || 0);
@@ -2784,6 +2899,7 @@ function openDialog(id) {
     void loadPairingState();
   }
   if (id === "history-dialog") renderHistory();
+  if (id === "settings-dialog") renderStatus();
 }
 for (const dialog of document.querySelectorAll("dialog")) {
   for (const close of dialog.querySelectorAll("[data-close]"))
@@ -3764,6 +3880,8 @@ function clearPrivateUI() {
   historyJobs.clear();
   threads.clear();
   listNodes.clear();
+  listNodePool.length = 0;
+  listRowHeightMeasured = false;
   seenListIDs.clear();
   listItems = [];
   listWindowStart = 0;
