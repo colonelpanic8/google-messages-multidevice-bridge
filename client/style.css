@@ -765,6 +765,7 @@ kbd {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   padding: 12px 24px 8px;
   contain: strict;
@@ -2148,7 +2149,7 @@ button.reaction:hover {
   *::backdrop {
     animation-duration: 1ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
+    transition-duration: 0s !important;
   }
 }
 

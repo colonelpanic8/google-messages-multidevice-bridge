@@ -19,6 +19,7 @@ lint:
     node --check client/emoji-data.mjs
     node --check tools/check-compose.mjs
     node --check tools/check-performance.mjs
+    node --check tools/check-scroll.mjs
     node --check tools/check-sync.mjs
     node --check tools/check-uploads.mjs
     node --check internal/api/pairinghelper/setup.mjs
