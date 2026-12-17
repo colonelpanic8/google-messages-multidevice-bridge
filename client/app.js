@@ -1099,18 +1099,6 @@ async function loadPreview(media) {
       media.dataset.mime,
     );
     if (signal.aborted || !media.isConnected) return;
-    // A preview has no size until it loads, so a thread resting at the bottom
-    // follows it down instead of being left short of its newest message.
-    const container = $("messages");
-    if (
-      container.scrollHeight - container.scrollTop - container.clientHeight <
-      80
-    )
-      media.addEventListener(
-        "load",
-        () => (container.scrollTop = container.scrollHeight),
-        { once: true },
-      );
     media.src = url;
   } catch {
     if (signal.aborted || !media.isConnected) return;
@@ -1731,7 +1719,7 @@ let threadWindowStart = 0,
   threadScrollFrame,
   threadRenderState,
   threadLastWidth = 0,
-  suppressThreadScroll = false;
+  threadMaxScrollTop;
 let threadHeaderConversation,
   threadHeaderSignature,
   threadContextConversation,
@@ -1744,24 +1732,25 @@ let threadSwitching = false;
 let fullHistory;
 let bulkRows = false;
 
-$("messages").addEventListener(
-  "scroll",
-  () => {
-    if (suppressThreadScroll) {
-      suppressThreadScroll = false;
-      return;
-    }
-    if (threadScrollFrame || !threadRenderState) return;
-    threadScrollFrame = requestAnimationFrame(() => {
-      threadScrollFrame = undefined;
-      mountThreadWindow();
-    });
-  },
-  { passive: true },
-);
-if (typeof ResizeObserver === "function")
+function scheduleThreadWindow() {
+  if (threadScrollFrame || !threadRenderState) return;
+  threadScrollFrame = requestAnimationFrame(() => {
+    threadScrollFrame = undefined;
+    mountThreadWindow();
+  });
+}
+$("messages").addEventListener("scroll", scheduleThreadWindow, {
+  passive: true,
+});
+if (typeof ResizeObserver === "function") {
   new ResizeObserver(([{ contentRect }]) => {
     if (!threadRenderState) return;
+    const container = $("messages");
+    const maxScrollTop = container.scrollHeight - container.clientHeight;
+    const atBottom =
+      Math.min(threadMaxScrollTop ?? maxScrollTop, maxScrollTop) -
+        container.scrollTop <=
+      1;
     const width = Math.round(contentRect.width);
     const widthChanged =
       threadLastWidth > 0 && Math.abs(width - threadLastWidth) >= 2;
@@ -1769,11 +1758,29 @@ if (typeof ResizeObserver === "function")
     if (widthChanged) {
       threadRenderState.entry.rowHeights?.clear();
       buildThreadOffsets(threadRenderState.entry);
-      mountThreadWindow({ force: true });
-    } else {
-      mountThreadWindow();
     }
+    mountThreadWindow({ force: widthChanged, atBottom });
+    threadMaxScrollTop = container.scrollHeight - container.clientHeight;
   }).observe($("messages"));
+  new ResizeObserver(() => {
+    const container = $("messages");
+    const maxScrollTop = container.scrollHeight - container.clientHeight;
+    if (
+      !container.clientHeight ||
+      !threadRenderState ||
+      threadNodesFor !== selected ||
+      threadWindowLayout !== threadRenderState.entry.layout ||
+      maxScrollTop === threadMaxScrollTop
+    )
+      return;
+    const scrollTop = container.scrollTop;
+    // Previews can move the bottom before the browser reports their new size.
+    const atBottom =
+      Math.min(threadMaxScrollTop ?? maxScrollTop, maxScrollTop) - scrollTop <=
+      1;
+    measureThreadWindow(scrollTop, atBottom, true);
+  }).observe($("rows"));
+}
 
 function rowStride(row, measuredHeight) {
   return (
@@ -1805,19 +1812,18 @@ function ensureMessageMounted(id) {
   if (index === undefined || !entry.offsets || !threadRenderState)
     return undefined;
   const container = $("messages");
-  const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
-  const rowTop = olderHeight + entry.offsets[index];
+  const rowTop = $("rows").offsetTop + entry.offsets[index];
   const rowHeight = entry.offsets[index + 1] - entry.offsets[index];
   container.scrollTop = Math.max(
     0,
     rowTop - (container.clientHeight - rowHeight) / 2,
   );
-  mountThreadWindow({ force: true });
+  mountThreadWindow({ force: true, atBottom: false });
   return threadNodes.get(key)?.node;
 }
 function mountThreadWindow({
   force = false,
-  atBottom = false,
+  atBottom,
   replacing = null,
   bulk = false,
 } = {}) {
@@ -1829,11 +1835,12 @@ function mountThreadWindow({
     buildThreadOffsets(entry);
   const container = $("messages");
   const rowsNode = $("rows");
-  const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
+  const scrollTop = container.scrollTop;
   const viewHeight = container.clientHeight || 800;
+  atBottom ??= container.scrollHeight - scrollTop - viewHeight <= 1;
   const targetScrollTop = atBottom
     ? Math.max(0, entry.totalHeight - viewHeight)
-    : Math.max(0, container.scrollTop - olderHeight);
+    : Math.max(0, scrollTop - rowsNode.offsetTop);
   const win = variableVirtualWindow(
     entry.offsets,
     entry.totalHeight,
@@ -1850,12 +1857,13 @@ function mountThreadWindow({
     win.start === threadWindowStart &&
     win.end === threadWindowEnd &&
     threadWindowLayout === entry.layout
-  )
+  ) {
+    if (atBottom) container.scrollTop = container.scrollHeight;
     return;
+  }
 
   const mounted = new Set();
   const visible = [];
-  const sliceRows = [];
   for (let i = win.start; i < win.end; i++) {
     const row = rows[i];
     mounted.add(row.key);
@@ -1892,7 +1900,6 @@ function mountThreadWindow({
         animateIn(node);
     }
     visible.push(cached.node);
-    sliceRows.push({ index: i, row, node: cached.node });
   }
   for (const [key, cached] of threadNodes) {
     if (!mounted.has(key)) {
@@ -1925,47 +1932,40 @@ function mountThreadWindow({
   threadWindowStart = win.start;
   threadWindowEnd = win.end;
   threadWindowLayout = entry.layout;
+  measureThreadWindow(scrollTop, atBottom);
+}
 
-  // Batch-measure ONLY rows not yet in entry.rowHeights so scrolling over
-  // already-measured history triggers zero forced synchronous layouts.
+function measureThreadWindow(scrollTop, atBottom, remeasure = false) {
+  const { entry } = threadRenderState;
+  const rows = entry.layout.rows;
+  const container = $("messages");
+  const viewportTopInRows = scrollTop - $("rows").offsetTop;
   let aboveDelta = 0;
   let anyChanged = false;
-  let unmeasured = null;
-  for (const item of sliceRows) {
-    if (!entry.rowHeights.has(item.row.key)) (unmeasured ??= []).push(item);
+  for (let i = threadWindowStart; i < threadWindowEnd; i++) {
+    const row = rows[i];
+    if (!remeasure && entry.rowHeights.has(row.key)) continue;
+    const measured = threadNodes.get(row.key).node.offsetHeight;
+    if (measured <= 0) continue;
+    const stride = rowStride(row, measured);
+    const delta = stride - (entry.offsets[i + 1] - entry.offsets[i]);
+    entry.rowHeights.set(row.key, stride);
+    if (!delta) continue;
+    anyChanged = true;
+    if (entry.offsets[i + 1] <= viewportTopInRows) aboveDelta += delta;
   }
-  if (unmeasured) {
-    const viewportTopInRows = Math.max(0, container.scrollTop - olderHeight);
-    for (const { index, row, node } of unmeasured) {
-      const measured = node.offsetHeight;
-      if (measured <= 0) continue;
-      const stride = rowStride(row, measured);
-      const prev = rowHeightEstimate(row);
-      entry.rowHeights.set(row.key, stride);
-      if (Math.abs(stride - prev) >= 1) {
-        anyChanged = true;
-        if (!atBottom && entry.offsets[index] < viewportTopInRows)
-          aboveDelta += stride - prev;
-      }
-    }
-  }
-  const setThreadScrollTop = (nextTop) => {
-    const prevTop = container.scrollTop;
-    container.scrollTop = nextTop;
-    if (container.scrollTop !== prevTop) suppressThreadScroll = true;
-  };
   if (anyChanged) {
     buildThreadOffsets(entry);
-    if (win.start > 0)
-      threadTopSpacer.style.height = `${Math.max(0, entry.offsets[win.start] - ROW_GAP)}px`;
-    if (win.end < rows.length)
-      threadBottomSpacer.style.height = `${Math.max(0, entry.totalHeight - entry.offsets[win.end] - ROW_GAP)}px`;
-    if (atBottom) setThreadScrollTop(container.scrollHeight);
-    else if (aboveDelta !== 0)
-      setThreadScrollTop(container.scrollTop + aboveDelta);
-  } else if (atBottom) {
-    setThreadScrollTop(container.scrollHeight);
+    if (threadWindowStart > 0)
+      threadTopSpacer.style.height = `${Math.max(0, entry.offsets[threadWindowStart] - ROW_GAP)}px`;
+    if (threadWindowEnd < rows.length)
+      threadBottomSpacer.style.height = `${Math.max(0, entry.totalHeight - entry.offsets[threadWindowEnd] - ROW_GAP)}px`;
+    scheduleThreadWindow();
   }
+  const scrollHeight = container.scrollHeight;
+  threadMaxScrollTop = scrollHeight - container.clientHeight;
+  if (atBottom) container.scrollTop = scrollHeight;
+  else if (aboveDelta) container.scrollTop = scrollTop + aboveDelta;
 }
 function rowSignature(row, conversation, pending) {
   if (row.kind === "divider") return row.label;
@@ -2115,36 +2115,10 @@ function renderThread() {
       const atBottom =
         container.scrollHeight - container.scrollTop - container.clientHeight <
         80;
-      let heightDirty = false;
-      for (const key of entry.dirtyKeys) {
-        const row = entry.layout.byKey.get(key);
-        if (!row) continue;
-        entry.rowHeights?.delete(key);
-        const cached = threadNodes.get(key);
-        if (!cached) {
-          heightDirty = true;
-          continue;
-        }
-        const signature = rowSignature(row, conversation, pending);
-        const node =
-          row.kind === "message"
-            ? buildMessageRow(row, conversation)
-            : buildOutboxRow(row, conversation);
-        unobservePreviews(cached.node);
-        cached.node.replaceWith(node);
-        threadNodes.set(key, {
-          node,
-          signature,
-          context,
-          message: row.message,
-        });
-        const measured = node.offsetHeight;
-        if (measured > 0) entry.rowHeights?.set(key, rowStride(row, measured));
-        heightDirty = true;
-      }
+      for (const key of entry.dirtyKeys) entry.rowHeights.delete(key);
       entry.dirtyKeys.clear();
-      if (heightDirty) buildThreadOffsets(entry);
-      if (atBottom) container.scrollTop = container.scrollHeight;
+      buildThreadOffsets(entry);
+      mountThreadWindow({ force: true, atBottom });
     }
     renderThreadStatus();
     renderFind();
@@ -2162,6 +2136,7 @@ function renderThread() {
     threadWindowStart = 0;
     threadWindowEnd = 0;
     threadWindowLayout = undefined;
+    threadMaxScrollTop = undefined;
     threadSwitching = true;
     animateIn($("thread").querySelector(".thread-header"));
   }
@@ -2200,11 +2175,10 @@ function renderThread() {
     preserveScroll = false;
   } else if (preserveScroll && anchorKey) {
     const anchorIndex = entry.layout.indexByKey.get(anchorKey);
-    const olderHeight = $("older").hidden ? 0 : $("older").offsetHeight;
     if (anchorIndex !== undefined) {
       container.scrollTop = Math.max(
         0,
-        olderHeight + entry.offsets[anchorIndex] - anchorDelta,
+        rowsNode.offsetTop + entry.offsets[anchorIndex] - anchorDelta,
       );
     }
     mountThreadWindow({ force: true, atBottom: false, replacing, bulk: true });
