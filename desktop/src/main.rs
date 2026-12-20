@@ -381,6 +381,25 @@ fn customize_image_menu(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn save_chooser(parent: Option<&gtk::Window>, name: &str) -> gtk::FileChooserNative {
+    use gtk::prelude::*;
+
+    let chooser = gtk::FileChooserNative::new(
+        Some("Save As"),
+        parent,
+        gtk::FileChooserAction::Save,
+        Some("_Save"),
+        Some("_Cancel"),
+    );
+    chooser.set_do_overwrite_confirmation(true);
+    chooser.set_current_name(name);
+    if let Some(dir) = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads) {
+        chooser.set_current_folder(dir);
+    }
+    chooser
+}
+
+#[cfg(target_os = "linux")]
 fn ask_for_destination(download: &webkit2gtk::Download) {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -394,18 +413,7 @@ fn ask_for_destination(download: &webkit2gtk::Download) {
             .web_view()
             .and_then(|view| view.toplevel())
             .and_then(|top| top.downcast::<gtk::Window>().ok());
-        let chooser = gtk::FileChooserNative::new(
-            Some("Save As"),
-            parent.as_ref(),
-            gtk::FileChooserAction::Save,
-            Some("_Save"),
-            Some("_Cancel"),
-        );
-        chooser.set_do_overwrite_confirmation(true);
-        chooser.set_current_name(&download_name(suggested, mime.as_deref()));
-        if let Some(dir) = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads) {
-            chooser.set_current_folder(dir);
-        }
+        let chooser = save_chooser(parent.as_ref(), &download_name(suggested, mime.as_deref()));
         // The dialog is owned by nothing, so it is kept alive until it answers.
         let keep = Rc::new(RefCell::new(None));
         let download = download.clone();
@@ -427,6 +435,79 @@ fn ask_for_destination(download: &webkit2gtk::Download) {
         *keep.borrow_mut() = Some(chooser);
         true
     });
+}
+
+/// Attachment names come from whoever sent the message, so only the final
+/// path component is offered to the save dialog.
+fn save_name(header: Option<&str>) -> String {
+    let name = header
+        .map(|value| percent_encoding::percent_decode_str(value).decode_utf8_lossy())
+        .unwrap_or_default();
+    std::path::Path::new(name.as_ref())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string())
+}
+
+/// WebKitGTK writes a download the page starts straight into the downloads
+/// directory, with no dialog and no sign that it did, and decides that before
+/// download-started is emitted. The page hands the bytes here instead. Returns
+/// false where the page should fall back to its own download.
+#[tauri::command]
+async fn save_file(
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gtk::prelude::*;
+
+        let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+            return Err("Expected file bytes.".into());
+        };
+        let name = save_name(
+            request
+                .headers()
+                .get("file-name")
+                .and_then(|value| value.to_str().ok()),
+        );
+        let (sender, mut receiver) = tauri::async_runtime::channel(1);
+        let parent = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let parent = parent.gtk_window().ok().map(|w| w.upcast::<gtk::Window>());
+                let chooser = save_chooser(parent.as_ref(), &name);
+                // The dialog is owned by nothing, so it is kept alive until it answers.
+                let keep = Rc::new(RefCell::new(None));
+                chooser.connect_response({
+                    let keep = keep.clone();
+                    move |chooser, response| {
+                        let path = match response {
+                            gtk::ResponseType::Accept => chooser.filename(),
+                            _ => None,
+                        };
+                        let _ = sender.try_send(path);
+                        keep.borrow_mut().take();
+                    }
+                });
+                chooser.show();
+                *keep.borrow_mut() = Some(chooser);
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some(path) = receiver.recv().await.ok_or("Save dialog interrupted.")? {
+            fs::write(&path, bytes)
+                .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (window, request);
+        Ok(false)
+    }
 }
 
 fn main() {
@@ -509,6 +590,7 @@ fn main() {
             clear_token,
             set_unread,
             notify,
+            save_file,
             dropped_files::read_dropped_files,
             clipboard::read_clipboard_image,
             #[cfg(target_os = "linux")]
@@ -562,6 +644,18 @@ mod tests {
         assert_eq!(select_token(None, stored), Some("stored".to_string()));
         let none = || None;
         assert_eq!(select_token(None, none), None);
+    }
+
+    #[test]
+    fn save_name_keeps_only_the_final_path_component() {
+        assert_eq!(
+            save_name(Some("Plano%20Media%20(1).pdf")),
+            "Plano Media (1).pdf"
+        );
+        assert_eq!(save_name(Some("..%2F..%2F.bashrc")), ".bashrc");
+        assert_eq!(save_name(Some("%2Fetc%2F")), "etc");
+        assert_eq!(save_name(Some("..")), "download");
+        assert_eq!(save_name(None), "download");
     }
 
     #[test]
