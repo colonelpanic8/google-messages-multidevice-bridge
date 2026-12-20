@@ -17,6 +17,7 @@ infer = "0.19"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
+percent-encoding = "2"
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 serde = { version = "1", features = ["derive"] }
 url = "2"

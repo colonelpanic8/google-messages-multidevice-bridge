@@ -1115,12 +1115,21 @@ async function downloadAttachment(attachment) {
     throw new Error(
       "Attachment unavailable. It may require the phone or exceed 20 MiB.",
     );
-  const url = URL.createObjectURL(
-    new Blob([await response.blob()], { type: attachment.mime || "" }),
-  );
+  const name = attachment.name || "attachment";
+  const blob = new Blob([await response.blob()], {
+    type: attachment.mime || "",
+  });
+  if (
+    desktop &&
+    (await desktop("save_file", await blob.arrayBuffer(), {
+      headers: { "file-name": encodeURIComponent(name) },
+    }))
+  )
+    return;
+  const url = URL.createObjectURL(blob);
   const link = el("a");
   link.href = url;
-  link.download = attachment.name || "attachment";
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
