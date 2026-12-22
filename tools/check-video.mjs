@@ -89,6 +89,21 @@ window.videoFixture = {
     at,
     { timeout: 5000 },
   );
+  const keptSpace = await video.evaluate(async (node) => {
+    const bubble = node.closest(".bubble");
+    const before = bubble.getBoundingClientRect();
+    await node.requestFullscreen();
+    try {
+      const during = bubble.getBoundingClientRect();
+      return (
+        Math.abs(during.width - before.width) < 1 &&
+        Math.abs(during.height - before.height) < 1
+      );
+    } finally {
+      await document.exitFullscreen();
+    }
+  });
+  assert(keptSpace, "Fullscreen must not collapse the video in the thread");
   const [download] = await Promise.all([
     page.waitForEvent("download"),
     page
