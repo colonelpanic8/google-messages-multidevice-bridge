@@ -53,6 +53,7 @@ var assets = map[string]asset{
 	"/view.mjs":                    {"view.mjs", "text/javascript; charset=utf-8"},
 	"/emoji.mjs":                   {"emoji.mjs", "text/javascript; charset=utf-8"},
 	"/emoji-data.mjs":              {"emoji-data.mjs", "text/javascript; charset=utf-8"},
+	"/mp4.mjs":                     {"mp4.mjs", "text/javascript; charset=utf-8"},
 	"/manifest.webmanifest":        {"manifest.webmanifest", "application/manifest+json; charset=utf-8"},
 	"/favicon.svg":                 {"favicon.svg", "image/svg+xml"},
 	"/sw.js":                       {"sw.js", "text/javascript; charset=utf-8"},

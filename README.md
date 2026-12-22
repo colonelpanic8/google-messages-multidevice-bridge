@@ -422,6 +422,11 @@ Run `tools/check-video.mjs` the same way to verify that a video plays inside its
 bubble, keeps playing when its message updates, downloads under its own name, and
 falls back to a file when the browser cannot decode it.
 
+The fixture's clip has half-second chunks and two seconds of audio up front, as
+iPhone videos do. WebKitGTK stalls on that layout, so the desktop app reorders the file
+in `client/mp4.mjs` before playing it. Browser checks do not cover WebKitGTK: open
+the fixture's Weekend plans thread in the desktop app and play the clip there.
+
 `tools/check-performance.mjs` runs against the same fixture. It checks live
 message updates, lazy reaction menus, background import updates, cached navigation,
 pending sends in empty threads, and attachment cleanup. It also measures redraws

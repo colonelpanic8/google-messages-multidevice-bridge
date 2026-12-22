@@ -10,6 +10,7 @@ const ASSETS = [
   "/view.mjs",
   "/emoji.mjs",
   "/emoji-data.mjs",
+  "/mp4.mjs",
   "/manifest.webmanifest",
   "/favicon.svg",
   "/icons/icon-192.png",

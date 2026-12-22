@@ -1086,7 +1086,11 @@ function previewURL(id, mime) {
     })
       .then(async (response) => {
         if (!response.ok) throw new Error("preview unavailable");
-        const blob = await response.blob();
+        let blob = await response.blob();
+        if (desktop && mime?.startsWith("video/")) {
+          const { interleaveMP4 } = await import("/mp4.mjs");
+          blob = interleaveMP4(await blob.arrayBuffer()) || blob;
+        }
         const url = URL.createObjectURL(
           mime && blob.type !== mime ? new Blob([blob], { type: mime }) : blob,
         );
