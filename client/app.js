@@ -1791,6 +1791,7 @@ let threadWindowStart = 0,
   threadScrollFrame,
   threadRenderState,
   threadLastWidth = 0,
+  pinnedThreadHeight,
   threadMaxScrollTop;
 let threadHeaderConversation,
   threadHeaderSignature,
@@ -1811,6 +1812,14 @@ function scheduleThreadWindow() {
     mountThreadWindow();
   });
 }
+function threadAtBottom(container) {
+  // Fullscreen can clamp scrollTop at an intermediate window size before
+  // ResizeObserver reports the new viewport.
+  if (pinnedThreadHeight && pinnedThreadHeight !== container.clientHeight)
+    return true;
+  const max = container.scrollHeight - container.clientHeight;
+  return Math.min(threadMaxScrollTop ?? max, max) - container.scrollTop <= 1;
+}
 $("messages").addEventListener("scroll", scheduleThreadWindow, {
   passive: true,
 });
@@ -1818,19 +1827,11 @@ if (typeof ResizeObserver === "function") {
   new ResizeObserver(([{ contentRect }]) => {
     if (!threadRenderState) return;
     const container = $("messages");
-    const maxScrollTop = container.scrollHeight - container.clientHeight;
-    const atBottom =
-      Math.min(threadMaxScrollTop ?? maxScrollTop, maxScrollTop) -
-        container.scrollTop <=
-      1;
+    const atBottom = threadAtBottom(container);
     const width = Math.round(contentRect.width);
     const widthChanged =
       threadLastWidth > 0 && Math.abs(width - threadLastWidth) >= 2;
     threadLastWidth = width;
-    if (widthChanged) {
-      threadRenderState.entry.rowHeights?.clear();
-      buildThreadOffsets(threadRenderState.entry);
-    }
     mountThreadWindow({ force: widthChanged, atBottom });
     threadMaxScrollTop = container.scrollHeight - container.clientHeight;
   }).observe($("messages"));
@@ -1845,12 +1846,7 @@ if (typeof ResizeObserver === "function") {
       maxScrollTop === threadMaxScrollTop
     )
       return;
-    const scrollTop = container.scrollTop;
-    // Previews can move the bottom before the browser reports their new size.
-    const atBottom =
-      Math.min(threadMaxScrollTop ?? maxScrollTop, maxScrollTop) - scrollTop <=
-      1;
-    measureThreadWindow(scrollTop, atBottom, true);
+    measureThreadWindow(container.scrollTop, threadAtBottom(container), true);
   }).observe($("rows"));
 }
 
@@ -1909,7 +1905,7 @@ function mountThreadWindow({
   const rowsNode = $("rows");
   const scrollTop = container.scrollTop;
   const viewHeight = container.clientHeight || 800;
-  atBottom ??= container.scrollHeight - scrollTop - viewHeight <= 1;
+  atBottom ??= threadAtBottom(container);
   const targetScrollTop = atBottom
     ? Math.max(0, entry.totalHeight - viewHeight)
     : Math.max(0, scrollTop - rowsNode.offsetTop);
@@ -1930,6 +1926,7 @@ function mountThreadWindow({
     win.end === threadWindowEnd &&
     threadWindowLayout === entry.layout
   ) {
+    pinnedThreadHeight = atBottom ? viewHeight : undefined;
     if (atBottom) container.scrollTop = container.scrollHeight;
     return;
   }
@@ -2017,9 +2014,17 @@ function measureThreadWindow(scrollTop, atBottom, remeasure = false) {
   let anyChanged = false;
   for (let i = threadWindowStart; i < threadWindowEnd; i++) {
     const row = rows[i];
-    if (!remeasure && entry.rowHeights.has(row.key)) continue;
-    const measured = threadNodes.get(row.key).node.offsetHeight;
+    // Keep offscreen measurements as estimates when the viewport changes.
+    const mounted = threadNodes.get(row.key);
+    if (
+      !remeasure &&
+      mounted.measuredWidth === threadLastWidth &&
+      entry.rowHeights.has(row.key)
+    )
+      continue;
+    const measured = mounted.node.offsetHeight;
     if (measured <= 0) continue;
+    mounted.measuredWidth = threadLastWidth;
     const stride = rowStride(row, measured);
     const delta = stride - (entry.offsets[i + 1] - entry.offsets[i]);
     entry.rowHeights.set(row.key, stride);
@@ -2037,6 +2042,7 @@ function measureThreadWindow(scrollTop, atBottom, remeasure = false) {
   }
   const scrollHeight = container.scrollHeight;
   threadMaxScrollTop = scrollHeight - container.clientHeight;
+  pinnedThreadHeight = atBottom ? container.clientHeight : undefined;
   if (atBottom) container.scrollTop = scrollHeight;
   else if (aboveDelta) container.scrollTop = scrollTop + aboveDelta;
 }
@@ -2209,6 +2215,7 @@ function renderThread() {
     threadWindowStart = 0;
     threadWindowEnd = 0;
     threadWindowLayout = undefined;
+    pinnedThreadHeight = undefined;
     threadMaxScrollTop = undefined;
     threadSwitching = true;
     animateIn($("thread").querySelector(".thread-header"));
