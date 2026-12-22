@@ -54,6 +54,14 @@ func TestBrowserFixture(t *testing.T) {
 	if err := s.PutMedia(audioMediaID, audio); err != nil {
 		t.Fatal(err)
 	}
+	videoMediaID := strings.Repeat("d", 64)
+	video, err := os.ReadFile("testdata/clip.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutMedia(videoMediaID, video); err != nil {
+		t.Fatal(err)
+	}
 	var photo bytes.Buffer
 	landscape := image.NewPaletted(image.Rect(0, 0, 3840, 2160), color.Palette{color.RGBA{228, 241, 237, 255}, color.RGBA{24, 106, 101, 255}})
 	for i := len(landscape.Pix) / 2; i < len(landscape.Pix); i++ {
@@ -69,6 +77,7 @@ func TestBrowserFixture(t *testing.T) {
 	appendRecord("message", "m2", model.Message{Schema: 1, ID: "m2", ConversationID: "synthetic-conversation", SenderID: "me", Time: now.Add(-2 * time.Minute), Text: "Sounds good! Around 3 works for me.", Direction: "outgoing", Status: "outgoing_displayed", Reactions: []model.Reaction{{Emoji: "👍", Participants: []string{"friend", "me"}}, {Emoji: "🎉", Participants: []string{"friend"}}}, Attachments: []model.Attachment{}})
 	appendRecord("message", "m3", model.Message{Schema: 1, ID: "m3", ConversationID: "synthetic-conversation", SenderID: "friend", Time: now.Add(-time.Minute), Text: "See you at the park! The video is still on the phone.", Direction: "incoming", Status: "incoming_complete", Reactions: []model.Reaction{}, Attachments: []model.Attachment{{ID: unavailableMediaID, Name: "park-preview.mp4", MIME: "video/mp4", Size: 7340032, Available: false}}})
 	appendRecord("message", "m3a", model.Message{Schema: 1, ID: "m3a", ConversationID: "synthetic-conversation", SenderID: "friend", Time: now.Add(-30 * time.Second), Direction: "incoming", Status: "incoming_complete", Reactions: []model.Reaction{}, Attachments: []model.Attachment{{ID: audioMediaID, Name: "voice-note.wav", MIME: "audio/wav", Size: int64(len(audio)), Available: true}}})
+	appendRecord("message", "m3b", model.Message{Schema: 1, ID: "m3b", ConversationID: "synthetic-conversation", SenderID: "friend", Time: now.Add(-20 * time.Second), Direction: "incoming", Status: "incoming_complete", Reactions: []model.Reaction{}, Attachments: []model.Attachment{{ID: videoMediaID, Name: "park.mp4", MIME: "video/mp4", Size: int64(len(video)), Available: true}}})
 	appendRecord("message", "m4", model.Message{Schema: 1, ID: "m4", ConversationID: "synthetic-conversation", SenderID: "me", Time: now, Direction: "outgoing", Status: "outgoing_complete", Reactions: []model.Reaction{}, Attachments: []model.Attachment{{ID: availableMediaID, Name: "park.png", MIME: "image/png", Size: int64(photo.Len()), Available: true}}})
 	// The conversation snapshots arrive after the messages they describe, as
 	// they do from Google.

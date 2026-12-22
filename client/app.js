@@ -1037,6 +1037,7 @@ function reportUnread() {
 
 // --- Thread -----------------------------------------------------------------
 
+const MEDIA_PREVIEWS = "img.preview, audio.preview, video.preview";
 const previewCache = new Map();
 const resolvedPreviews = new Map();
 let previewAbort = new AbortController();
@@ -1064,8 +1065,17 @@ function clearPreviews() {
   resolvedPreviews.clear();
 }
 function unobservePreviews(node) {
-  for (const media of node.querySelectorAll("img.preview, audio.preview"))
+  for (const media of node.querySelectorAll(MEDIA_PREVIEWS))
     previewObserver?.unobserve(media);
+}
+// Moving the element within one task keeps it playing.
+function keepPlayback(from, to) {
+  for (const old of from.querySelectorAll("audio.preview, video.preview")) {
+    if (!old.currentTime) continue;
+    for (const media of to.querySelectorAll(old.tagName))
+      if (media.dataset.attachmentId === old.dataset.attachmentId)
+        media.replaceWith(old);
+  }
 }
 function previewURL(id, mime) {
   let pending = previewCache.get(id);
@@ -1102,8 +1112,8 @@ async function loadPreview(media) {
     media.src = url;
   } catch {
     if (signal.aborted || !media.isConnected) return;
-    if (media.tagName === "IMG") media.dispatchEvent(new Event("error"));
-    else media.remove();
+    if (media.tagName === "AUDIO") media.remove();
+    else media.dispatchEvent(new Event("error"));
   }
 }
 async function downloadAttachment(attachment) {
@@ -1153,7 +1163,54 @@ function renderAttachment(message, index, readOnly) {
     else void loadPreview(img);
     return bubble;
   }
+  // Until the phone uploads a video, its preview is only a still thumbnail.
+  if (
+    attachment.available &&
+    !attachment.preview &&
+    attachment.mime?.startsWith("video/")
+  )
+    return renderVideo(attachment, readOnly);
   return renderFileAttachment(attachment, readOnly);
+}
+function renderVideo(attachment, readOnly) {
+  const bubble = el("div", undefined, "bubble media");
+  const video = el("video", undefined, "preview");
+  video.controls = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.setAttribute("aria-label", attachment.name || "Video attachment");
+  video.dataset.attachmentId = attachment.id;
+  video.dataset.mime = attachment.mime;
+  const showFile = () =>
+    video
+      .closest(".bubble")
+      ?.replaceWith(renderFileAttachment(attachment, readOnly));
+  video.onerror = showFile;
+  // An unsupported video codec can still load as sound without a picture.
+  video.onloadedmetadata = () => {
+    if (!video.videoWidth) showFile();
+  };
+  bubble.append(video, downloadButton(attachment));
+  const cached = resolvedPreviews.get(attachment.id);
+  if (cached) video.src = cached;
+  else if (previewObserver) previewObserver.observe(video);
+  else void loadPreview(video);
+  return bubble;
+}
+function downloadButton(attachment) {
+  const download = button(undefined, "icon-button", async () => {
+    download.disabled = true;
+    try {
+      await downloadAttachment(attachment);
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      download.disabled = false;
+    }
+  });
+  download.setAttribute("aria-label", "Download");
+  download.append(icon("download"));
+  return download;
 }
 function requestFullMedia(id) {
   return request(`/v1/attachments/${encodeURIComponent(id)}/request`, {
@@ -1191,21 +1248,7 @@ function renderFileAttachment(attachment, readOnly) {
     else void loadPreview(audio);
   }
   node.append(icon(playable ? "mic" : "file"), info);
-  if (attachment.available) {
-    const download = button(undefined, "icon-button", async () => {
-      download.disabled = true;
-      try {
-        await downloadAttachment(attachment);
-      } catch (error) {
-        notice(error.message);
-      } finally {
-        download.disabled = false;
-      }
-    });
-    download.setAttribute("aria-label", "Download");
-    download.append(icon("download"));
-    node.append(download);
-  }
+  if (attachment.available) node.append(downloadButton(attachment));
   if (attachment.requestable && !readOnly) {
     const requestButton = button("Get from phone", "request", async () => {
       requestButton.disabled = true;
@@ -1613,7 +1656,9 @@ function buildMessageRow(row, conversation) {
   for (let index = 0; index < attachments.length; index++)
     bubbles.append(renderAttachment(message, index, message.read_only));
   if (message.time)
-    for (const bubble of bubbles.children) bubble.dataset.time = message.time;
+    // A tooltip would cover a video's controls.
+    for (const bubble of bubbles.children)
+      if (!bubble.querySelector("video")) bubble.dataset.time = message.time;
   line.append(bubbles);
   if (!message.deleted && !readOnly && direction !== "system")
     line.append(reactionPicker(), replyActionButton());
@@ -1894,6 +1939,7 @@ function mountThreadWindow({
       if (cached) {
         unobservePreviews(cached.node);
         cached.node.replaceWith(node);
+        keepPlayback(cached.node, node);
         entry.rowHeights?.delete(row.key);
       }
       cached = { node, signature, context, message: row.message };
