@@ -1073,9 +1073,13 @@ function unobservePreviews(node) {
 function keepPlayback(from, to) {
   for (const old of from.querySelectorAll("audio.preview, video.preview")) {
     if (!old.currentTime) continue;
-    for (const media of to.querySelectorAll(old.tagName))
-      if (media.dataset.attachmentId === old.dataset.attachmentId)
-        media.replaceWith(old);
+    for (const media of to.querySelectorAll(old.tagName)) {
+      if (media.dataset.attachmentId !== old.dataset.attachmentId) continue;
+      if (old.tagName === "VIDEO")
+        media.parentElement.style.containIntrinsicSize =
+          old.parentElement.style.containIntrinsicSize;
+      media.replaceWith(old);
+    }
   }
 }
 function previewURL(id, mime) {
@@ -1203,6 +1207,12 @@ function renderVideo(attachment, readOnly) {
   const overlay = el("div", undefined, "video-overlay");
   overlay.append(downloadButton(attachment));
   bubble.append(video, overlay);
+  // Fullscreen takes the video out of flow. Keep the thread from shrinking.
+  new ResizeObserver(([{ contentRect }]) => {
+    const { width, height } = contentRect;
+    if (width && height && !bubble.contains(document.fullscreenElement))
+      bubble.style.containIntrinsicSize = `${width}px ${height}px`;
+  }).observe(bubble);
   const cached = resolvedPreviews.get(attachment.id);
   if (cached) video.src = cached;
   else if (previewObserver) previewObserver.observe(video);

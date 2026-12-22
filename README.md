@@ -428,7 +428,9 @@ the file in `client/mp4.mjs` before playing it. To check WebKitGTK's native
 controls, open Weekend plans in the desktop app and wait at least four seconds
 after the first frame appears before pressing play. Check that the elapsed
 time advances, the duration reads `00:08`, and the loading spinner disappears.
-Pause, seek, and replay the clip. Repeat with the voice note (`00:01`).
+Pause, seek, and replay the clip. Enter and leave fullscreen and check that
+the thread stays in place. Repeat the playback checks with the voice note
+(`00:01`).
 
 `tools/check-performance.mjs` runs against the same fixture. It checks live
 message updates, lazy reaction menus, background import updates, cached navigation,

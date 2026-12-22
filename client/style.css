@@ -964,6 +964,9 @@ kbd {
   /* Leave room for the player plus the reaction and reply buttons. */
   min-width: min(100%, 296px);
 }
+.bubble.media:has(> video:fullscreen) {
+  contain: size;
+}
 .bubble.media + .bubble,
 .bubble + .bubble {
   margin-top: 4px;
