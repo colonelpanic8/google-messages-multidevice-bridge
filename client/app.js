@@ -11,6 +11,7 @@ import {
   clipboardImages,
   pastedImageName,
   pastedImages,
+  refreshPlaybackControls,
   splitRequests,
   validateAttachments,
 } from "/stream.mjs";
@@ -1176,15 +1177,20 @@ function renderAttachment(message, index, readOnly) {
     return renderVideo(attachment, readOnly);
   return renderFileAttachment(attachment, readOnly);
 }
+function previewPlayer(tag, attachment) {
+  const media = el(tag, undefined, "preview");
+  media.controls = true;
+  media.preload = "metadata";
+  media.dataset.attachmentId = attachment.id;
+  media.dataset.mime = attachment.mime;
+  if (desktop) refreshPlaybackControls(media);
+  return media;
+}
 function renderVideo(attachment, readOnly) {
   const bubble = el("div", undefined, "bubble media");
-  const video = el("video", undefined, "preview");
-  video.controls = true;
+  const video = previewPlayer("video", attachment);
   video.playsInline = true;
-  video.preload = "metadata";
   video.setAttribute("aria-label", attachment.name || "Video attachment");
-  video.dataset.attachmentId = attachment.id;
-  video.dataset.mime = attachment.mime;
   const showFile = () =>
     video
       .closest(".bubble")
@@ -1194,7 +1200,9 @@ function renderVideo(attachment, readOnly) {
   video.onloadedmetadata = () => {
     if (!video.videoWidth) showFile();
   };
-  bubble.append(video, downloadButton(attachment));
+  const overlay = el("div", undefined, "video-overlay");
+  overlay.append(downloadButton(attachment));
+  bubble.append(video, overlay);
   const cached = resolvedPreviews.get(attachment.id);
   if (cached) video.src = cached;
   else if (previewObserver) previewObserver.observe(video);
@@ -1240,11 +1248,7 @@ function renderFileAttachment(attachment, readOnly) {
     ),
   );
   if (playable) {
-    const audio = el("audio", undefined, "preview");
-    audio.controls = true;
-    audio.preload = "metadata";
-    audio.dataset.attachmentId = attachment.id;
-    audio.dataset.mime = attachment.mime;
+    const audio = previewPlayer("audio", attachment);
     info.append(audio);
     const cached = resolvedPreviews.get(attachment.id);
     if (cached) audio.src = cached;

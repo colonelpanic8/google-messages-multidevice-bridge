@@ -113,6 +113,21 @@ export function validateAttachments(files) {
   return size;
 }
 
+// WebKitGTK can fire "playing" before the first played range exists. Its
+// controls then keep the loading spinner until another readiness event.
+export function refreshPlaybackControls(media) {
+  media.addEventListener("timeupdate", function refresh() {
+    if (!media.played.length) return;
+    media.removeEventListener("timeupdate", refresh);
+    if (
+      !media.error &&
+      media.networkState === media.NETWORK_LOADING &&
+      media.readyState === media.HAVE_FUTURE_DATA
+    )
+      media.dispatchEvent(new Event("canplay"));
+  });
+}
+
 export function pastedImages(clipboardData) {
   const fromItems = [...(clipboardData?.items || [])]
     .filter((item) => item.kind === "file" && item.type.startsWith("image/"))

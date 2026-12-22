@@ -960,6 +960,10 @@ kbd {
 .row.outgoing .bubble.media {
   margin-inline-start: auto;
 }
+.row:has(video.preview) {
+  /* Leave room for the player plus the reaction and reply buttons. */
+  min-width: min(100%, 296px);
+}
 .bubble.media + .bubble,
 .bubble + .bubble {
   margin-top: 4px;
@@ -972,19 +976,33 @@ kbd {
 }
 .bubble video.preview {
   display: block;
-  min-width: 200px;
+  /* WebKitGTK drops the timeline on narrower players. */
+  min-width: 224px;
   max-width: 100%;
   max-height: 360px;
   background: #000;
 }
-.bubble.media .icon-button {
+.video-overlay {
   position: absolute;
+  inset: 0;
+  container: video / size;
+  pointer-events: none;
+}
+.video-overlay .icon-button {
+  position: absolute;
+  pointer-events: auto;
   top: 8px;
   inset-inline-end: 8px;
   width: 32px;
   height: 32px;
   color: #fff;
   background: rgb(0 0 0 / 55%);
+}
+/* WebKitGTK moves mute to the top right when the bottom bar is too small. */
+@container video (width < 360px) or (height < 136px) {
+  .video-overlay .icon-button {
+    inset-inline-end: 60px;
+  }
 }
 .attachment {
   display: flex;

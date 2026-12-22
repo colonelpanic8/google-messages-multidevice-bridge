@@ -13,6 +13,7 @@ import {
   clipboardImages,
   pastedImageName,
   pastedImages,
+  refreshPlaybackControls,
   validateAttachments,
   walkOlder,
 } from "./stream.mjs";
@@ -166,6 +167,48 @@ test("attachment limits are checked before network activity", () => {
     () => validateAttachments([{ size: 20 * 1024 * 1024 + 1 }]),
     /20 MiB/,
   );
+});
+
+function player() {
+  return Object.assign(new EventTarget(), {
+    NETWORK_LOADING: 2,
+    HAVE_FUTURE_DATA: 3,
+    networkState: 2,
+    readyState: 3,
+    played: { length: 0 },
+  });
+}
+
+test("desktop controls refresh once when playback starts before the first played range", () => {
+  const media = player();
+  let refreshes = 0;
+  media.addEventListener("canplay", () => refreshes++);
+  refreshPlaybackControls(media);
+  media.dispatchEvent(new Event("playing"));
+  media.dispatchEvent(new Event("timeupdate"));
+  assert.equal(refreshes, 0);
+  media.played.length = 1;
+  media.dispatchEvent(new Event("timeupdate"));
+  assert.equal(refreshes, 1);
+  media.dispatchEvent(new Event("timeupdate"));
+  assert.equal(refreshes, 1);
+});
+
+test("desktop controls leave stalled, failed and fully loaded players alone", () => {
+  for (const state of [
+    { readyState: 2 },
+    { error: new Error("decode failed") },
+    { readyState: 4 },
+    { networkState: 1 },
+  ]) {
+    const media = Object.assign(player(), state);
+    let refreshes = 0;
+    media.addEventListener("canplay", () => refreshes++);
+    refreshPlaybackControls(media);
+    media.played.length = 1;
+    media.dispatchEvent(new Event("timeupdate"));
+    assert.equal(refreshes, 0);
+  }
 });
 
 test("clipboard image files become attachments without consuming text paste", () => {

@@ -423,9 +423,12 @@ bubble, keeps playing when its message updates, downloads under its own name, an
 falls back to a file when the browser cannot decode it.
 
 The fixture's clip has half-second chunks and two seconds of audio up front, as
-iPhone videos do. WebKitGTK stalls on that layout, so the desktop app reorders the file
-in `client/mp4.mjs` before playing it. Browser checks do not cover WebKitGTK: open
-the fixture's Weekend plans thread in the desktop app and play the clip there.
+iPhone videos do. WebKitGTK stalls on that layout, so the desktop app reorders
+the file in `client/mp4.mjs` before playing it. To check WebKitGTK's native
+controls, open Weekend plans in the desktop app and wait at least four seconds
+after the first frame appears before pressing play. Check that the elapsed
+time advances, the duration reads `00:08`, and the loading spinner disappears.
+Pause, seek, and replay the clip. Repeat with the voice note (`00:01`).
 
 `tools/check-performance.mjs` runs against the same fixture. It checks live
 message updates, lazy reaction menus, background import updates, cached navigation,

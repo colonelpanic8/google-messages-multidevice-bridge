@@ -39,19 +39,26 @@ window.videoFixture = {
     () => document.querySelector("video.preview")?.videoWidth === 640,
   );
   const video = page.locator("video.preview");
-  for (const width of [1280, 375]) {
+  for (const width of [1280, 761, 375, 320]) {
     await page.setViewportSize({ width, height: 800 });
     const fits = await video.evaluate((node) => {
-      const bubble = node.closest(".bubble").getBoundingClientRect();
+      const bubble = node.closest(".bubble");
+      const download = bubble.querySelector("button").getBoundingClientRect();
+      const reaction = node
+        .closest(".bubble-line")
+        .querySelector(".react")
+        .getBoundingClientRect();
       const box = node.getBoundingClientRect();
       return (
-        box.width > 200 &&
+        box.width >= 220 &&
         box.width <= 360 &&
         Math.abs(box.height - (box.width * 9) / 16) < 1 &&
-        Math.abs(bubble.width - box.width) < 1
+        Math.abs(bubble.getBoundingClientRect().width - box.width) < 1 &&
+        reaction.left >= box.right &&
+        (box.width >= 360 || box.right - download.right >= 54)
       );
     });
-    assert(fits, `Video should fit its bubble at ${width}px`);
+    assert(fits, `Video and controls should fit without overlap at ${width}px`);
   }
   await page.setViewportSize({ width: 1280, height: 800 });
   await video.hover();
