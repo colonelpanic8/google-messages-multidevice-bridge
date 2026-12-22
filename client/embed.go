@@ -5,5 +5,5 @@ package client
 
 import "embed"
 
-//go:embed index.html style.css app.js stream.mjs view.mjs emoji.mjs emoji-data.mjs sw.js manifest.webmanifest favicon.svg icons
+//go:embed index.html style.css app.js stream.mjs view.mjs emoji.mjs emoji-data.mjs mp4.mjs sw.js manifest.webmanifest favicon.svg icons
 var Files embed.FS

@@ -17,6 +17,7 @@ lint:
     node --check client/view.mjs
     node --check client/emoji.mjs
     node --check client/emoji-data.mjs
+    node --check client/mp4.mjs
     node --check tools/check-compose.mjs
     node --check tools/check-performance.mjs
     node --check tools/check-scroll.mjs
