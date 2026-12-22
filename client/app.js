@@ -1200,7 +1200,9 @@ function renderVideo(attachment, readOnly) {
   video.onloadedmetadata = () => {
     if (!video.videoWidth) showFile();
   };
-  bubble.append(video, downloadButton(attachment));
+  const overlay = el("div", undefined, "video-overlay");
+  overlay.append(downloadButton(attachment));
+  bubble.append(video, overlay);
   const cached = resolvedPreviews.get(attachment.id);
   if (cached) video.src = cached;
   else if (previewObserver) previewObserver.observe(video);
