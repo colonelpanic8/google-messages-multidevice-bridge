@@ -1200,6 +1200,13 @@ function renderVideo(attachment, readOnly) {
       .closest(".bubble")
       ?.replaceWith(renderFileAttachment(attachment, readOnly));
   video.onerror = showFile;
+  // Fit 360px by width alone: a height limit would letterbox tall videos that
+  // hit the minimum width.
+  video.onresize = () => {
+    const { videoWidth, videoHeight } = video;
+    if (videoHeight)
+      video.style.width = `${Math.min(videoWidth, (360 * videoWidth) / videoHeight)}px`;
+  };
   // An unsupported video codec can still load as sound without a picture.
   video.onloadedmetadata = () => {
     if (!video.videoWidth) showFile();

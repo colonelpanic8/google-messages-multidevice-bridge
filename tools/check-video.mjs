@@ -117,6 +117,30 @@ window.videoFixture = {
   );
 
   await page.route("**/v1/attachments/dddd*", (route) =>
+    route.fulfill({ path: "internal/api/testdata/portrait.mp4" }),
+  );
+  await open();
+  await page.waitForFunction(
+    () => document.querySelector("video.preview")?.videoWidth === 270,
+  );
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const box = await video.evaluate((node) => ({
+      width: node.offsetWidth,
+      height: node.offsetHeight,
+      bubble: node.closest(".bubble").offsetWidth,
+    }));
+    assert(
+      box.width >= 224 &&
+        box.bubble === box.width &&
+        Math.abs(box.height - (box.width * 16) / 9) <= 1,
+      `A portrait video should keep its shape at ${width}px, got ${box.width}x${box.height}`,
+    );
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  await page.unroute("**/v1/attachments/dddd*");
+  await page.route("**/v1/attachments/dddd*", (route) =>
     route.fulfill({ body: "not a video" }),
   );
   await open();
