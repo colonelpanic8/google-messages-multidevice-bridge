@@ -26,14 +26,50 @@ export default async function checkScroll(page) {
 
     messages.scrollTop = messages.scrollHeight;
     await settle();
-    const newest = rows.lastElementChild;
-    if (!newest.textContent.includes("Message 1500") || bottomGap() > 1)
+    if (
+      !rows.lastElementChild.textContent.includes("Message 1500") ||
+      bottomGap() > 1
+    )
       throw new Error("Scrolling to the bottom must reveal the latest message");
 
+    // Fullscreen can briefly grow the viewport beyond its final size before
+    // the next resize notification. The browser clamps scrollTop immediately.
+    const height = messages.clientHeight;
+    messages.style.flex = "none";
+    messages.style.height = `${height + 87}px`;
+    const clamped = messages.scrollTop;
+    messages.style.height = `${height + 47}px`;
+    await settle();
+    if (messages.scrollTop <= clamped || bottomGap() > 1)
+      throw new Error("A rapid resize must keep the latest message in view");
+    messages.style.flex = "";
+    messages.style.height = "";
+    await settle();
+
+    messages.scrollTop -= messages.clientHeight;
+    await settle();
+    const top = messages.getBoundingClientRect().top;
+    const anchor = [...rows.querySelectorAll(".row")].find(
+      (row) => row.getBoundingClientRect().top >= top,
+    );
+    const beforeResize = anchor.getBoundingClientRect().top;
+    messages.style.width = `${messages.clientWidth - 40}px`;
+    await settle();
+    messages.style.width = "";
+    await settle();
+    if (Math.abs(anchor.getBoundingClientRect().top - beforeResize) > 1)
+      throw new Error(
+        "Resizing rows that still fit must keep the reading position",
+      );
+    messages.scrollTop = messages.scrollHeight;
+    await settle();
+
     // Simulate a preview expanding after its message has already rendered.
+    const newest = rows.lastElementChild;
+    const oldHeight = messages.scrollHeight;
     newest.style.paddingTop = `${messages.clientHeight * 2}px`;
     await settle();
-    if (bottomGap() > 1)
+    if (messages.scrollHeight <= oldHeight || bottomGap() > 1)
       throw new Error("The bottom must follow late row growth");
 
     messages.scrollTop -= messages.clientHeight;
