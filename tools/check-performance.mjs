@@ -20,12 +20,15 @@ export default async function checkPerformance(page, verify = true) {
         (await response.text()) +
         `
 const measurements = { renders: 0, lists: 0 };
+const revoked = new Set();
+const revoke = URL.revokeObjectURL.bind(URL);
+URL.revokeObjectURL = (url) => { revoke(url); revoked.add(url); };
 const originalThreadRender = renderThread;
 renderThread = () => { measurements.renders++; const start = performance.now(); originalThreadRender(); measurements.lastRenderMilliseconds = performance.now() - start; };
 const originalListRender = renderList;
 renderList = () => { measurements.lists++; const start = performance.now(); originalListRender(); measurements.lastListMilliseconds = performance.now() - start; };
 window.performanceFixture = {
-  measurements, renderThread, applyEvent, select, loadAll,
+  measurements, renderThread, applyEvent, select, loadAll, revoked,
   previews: () => previewCache.size,
   message: () => threads.get(selected).messages.get("long-1500"),
 };`,
@@ -58,6 +61,11 @@ window.performanceFixture = {
   await reaction.click();
   await page.getByRole("button", { name: "React 👍", exact: true }).waitFor();
   await reaction.click();
+  // The live update below targets the newest row, outside the initial window.
+  await page.locator("#messages").evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
+  await page.getByText("Message 1500", { exact: true }).waitFor();
   const result = await page.evaluate(async () => {
     const f = window.performanceFixture;
     const settle = () =>
@@ -160,11 +168,14 @@ window.performanceFixture = {
       window.performanceFixture.select("synthetic-conversation"),
     );
     await page.waitForFunction(
-      () => document.querySelector("#rows img.preview")?.naturalWidth > 0,
+      () =>
+        document.querySelector("#rows img.preview")?.naturalWidth > 0 &&
+        document.querySelector("#rows audio.preview")?.duration > 0 &&
+        document.querySelector("#rows video.preview")?.videoWidth > 0,
     );
-    const previewURL = await page
-      .locator("#rows img.preview")
-      .getAttribute("src");
+    const previewURLs = await page
+      .locator("#rows .preview")
+      .evaluateAll((nodes) => nodes.map((node) => node.src));
     await page.evaluate(() =>
       window.performanceFixture.select("synthetic-group"),
     );
@@ -172,15 +183,12 @@ window.performanceFixture = {
       () => window.performanceFixture.previews() === 0,
     );
     assert(
-      await page.evaluate(async (url) => {
-        try {
-          await fetch(url);
-          return false;
-        } catch {
-          return true;
-        }
-      }, previewURL),
-      "Leaving a conversation must release its image URLs",
+      await page.evaluate(
+        (urls) =>
+          urls.every((url) => window.performanceFixture.revoked.has(url)),
+        previewURLs,
+      ),
+      "Leaving a conversation must revoke every media preview URL",
     );
   }
   const list = await page.evaluate(async () => {
@@ -253,7 +261,7 @@ window.performanceFixture = {
       data: {
         id: "perf-1",
         name: "Renamed without a frame",
-        updated: "2020-01-01T00:00:00Z",
+        updated: new Date().toISOString(),
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 500));
