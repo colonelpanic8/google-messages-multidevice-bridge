@@ -1656,7 +1656,9 @@ function buildMessageRow(row, conversation) {
   for (let index = 0; index < attachments.length; index++)
     bubbles.append(renderAttachment(message, index, message.read_only));
   if (message.time)
-    for (const bubble of bubbles.children) bubble.dataset.time = message.time;
+    // A tooltip would cover a video's controls.
+    for (const bubble of bubbles.children)
+      if (!bubble.querySelector("video")) bubble.dataset.time = message.time;
   line.append(bubbles);
   if (!message.deleted && !readOnly && direction !== "system")
     line.append(reactionPicker(), replyActionButton());

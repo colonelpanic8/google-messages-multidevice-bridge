@@ -54,6 +54,11 @@ window.videoFixture = {
     assert(fits, `Video should fit its bubble at ${width}px`);
   }
   await page.setViewportSize({ width: 1280, height: 800 });
+  await video.hover();
+  assert(
+    !(await page.locator(".bubble:has(video.preview)").getAttribute("title")),
+    "A timestamp tooltip must not cover the video controls",
+  );
   await video.evaluate(async (node) => {
     node.muted = true;
     await node.play();
