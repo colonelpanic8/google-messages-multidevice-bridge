@@ -206,7 +206,8 @@ requires it again. After unlocking, the client loads one snapshot of each record
 and then applies durable SSE events in place, so the view stays current without
 polling or re-rendering the whole list. Opening a thumbnail in the image viewer
 asks the phone for the full image when supported and replaces the preview when
-it arrives. Image previews are discarded on lock. An opt-in toggle raises browser
+it arrives. Voice notes and videos play inline; a format the browser cannot decode
+stays a downloadable file. Media previews are discarded on lock. An opt-in toggle raises browser
 notifications for new incoming messages in hidden tabs or unselected conversations;
 replayed history never notifies. Web assets and the pairing-helper ZIP are public.
 Every `/v1/` route requires bearer
@@ -416,6 +417,10 @@ Run `tools/check-uploads.mjs` the same way from the repository root in a fresh
 session to verify multi-photo selection, removal, and retry after an interrupted
 upload. It checks that a 4K photo fits its bubble on desktop and mobile, uploads
 byte-for-byte, and keeps its selection order in the synthetic bridge's outbox.
+
+Run `tools/check-video.mjs` the same way to verify that a video plays inside its
+bubble, keeps playing when its message updates, downloads under its own name, and
+falls back to a file when the browser cannot decode it.
 
 `tools/check-performance.mjs` runs against the same fixture. It checks live
 message updates, lazy reaction menus, background import updates, cached navigation,
