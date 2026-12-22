@@ -1200,6 +1200,23 @@ function renderVideo(attachment, readOnly) {
       .closest(".bubble")
       ?.replaceWith(renderFileAttachment(attachment, readOnly));
   video.onerror = showFile;
+  // Fit 360px by width alone: a height limit would letterbox tall videos that
+  // hit the minimum width.
+  video.onresize = () => {
+    const { videoWidth, videoHeight } = video;
+    if (videoHeight)
+      video.style.width = `${Math.min(videoWidth, (360 * videoWidth) / videoHeight)}px`;
+  };
+  // WebKitGTK can paint the first frame before applying the video's rotation,
+  // leaving it sideways and squashed. A tiny seek repaints it.
+  if (desktop)
+    video.addEventListener(
+      "loadeddata",
+      () => {
+        if (video.paused && !video.currentTime) video.currentTime = 0.001;
+      },
+      { once: true },
+    );
   // An unsupported video codec can still load as sound without a picture.
   video.onloadedmetadata = () => {
     if (!video.videoWidth) showFile();

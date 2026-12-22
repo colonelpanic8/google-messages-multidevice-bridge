@@ -982,7 +982,6 @@ kbd {
   /* WebKitGTK drops the timeline on narrower players. */
   min-width: 224px;
   max-width: 100%;
-  max-height: 360px;
   background: #000;
 }
 .video-overlay {
