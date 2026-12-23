@@ -12,6 +12,8 @@ This is an unpacked Chromium Manifest V3 extension. It has no build step and doe
 
 Leave **Enable background recovery** checked during a successful handoff to let any bridge client initiate future reconnections. Chrome can run the pairing helper's service worker without keeping the setup tab open.
 
+> **Chrome DBSC note:** Standard Chrome profiles with Device Bound Session Credentials (DBSC) enabled rotate `__Secure-1PSIDTS` every ~10-15 minutes, which can cause an existing bridge session to hit `HTTP 401: 16` roughly 15 minutes after pairing. Background recovery helps supply fresh cookies when initiating a new re-pair, but does not keep DBSC-rotated cookies valid in an active session. To avoid this, capture cookies from a non-DBSC session (such as a Firefox Private Window closed immediately after extraction, or Chrome with DBSC disabled).
+
 The runtime ZIP should copy these files unchanged: `manifest.json`, `service-worker.js`, `setup.html`, `setup.css`, `setup.mjs`, and `core.mjs`. `README.md` may also be included. No compilation, dependency installation, or generated artifact is needed.
 
 ## Test
