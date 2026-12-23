@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/pblite"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
@@ -940,5 +941,99 @@ func TestFillMissingIDsFromNestedFields(t *testing.T) {
 	m := update.GetMessageEvent().GetData()[0]
 	if m.GetMessageID() != "147648" || m.GetConversationID() != "1081" {
 		t.Fatalf("message ids %q %q", m.GetMessageID(), m.GetConversationID())
+	}
+}
+
+func attestationErrorBody(t *testing.T, code int64) []byte {
+	t.Helper()
+	resp := &gmproto.ErrorResponse{Type: 7, Message: "The caller does not have permission"}
+	if code != 0 {
+		resp.Class = []*gmproto.ErrorResponse_ErrorClass{{
+			Class:        "type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError",
+			TachyonError: &gmproto.ErrorResponse_TachyonError{Code: code},
+		}}
+	}
+	body, err := pblite.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestSignInGaiaReportsAttestationAndRetriesWithBotGuardToken(t *testing.T) {
+	var requests []*gmproto.SignInGaiaRequest
+	var userAgents []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		req := &gmproto.SignInGaiaRequest{}
+		if err := pblite.Unmarshal(body, req); err != nil {
+			t.Errorf("unmarshal SignInGaia: %v", err)
+		}
+		requests = append(requests, req)
+		userAgents = append(userAgents, r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", ContentTypePBLite)
+		if req.GetInner().GetBotGuardToken() == nil {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write(attestationErrorBody(t, 49))
+			return
+		}
+		// A successful response that lists no primary devices.
+		ok, err := pblite.Marshal(&gmproto.SignInGaiaResponse{
+			DeviceData: &gmproto.SignInGaiaResponse_DeviceData{
+				DeviceWrapper: &gmproto.SignInGaiaResponse_DeviceData_DeviceWrapper{
+					Device: &gmproto.Device{SourceID: "SYNTHETIC"},
+				},
+			},
+			TokenData: &gmproto.TokenData{TachyonAuthToken: []byte("synthetic"), TTL: int64(time.Hour / time.Microsecond)},
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write(ok)
+	}))
+	defer server.Close()
+	c, _ := testClientWithServer(server)
+	c.AuthData.SetCookies(map[string]string{"SAPISID": "synthetic"})
+
+	_, _, err := c.StartGaiaPairing(context.Background(), context.Background(), nil)
+	if !errors.Is(err, events.ErrAttestationRequired) {
+		t.Fatalf("first attempt: %v", err)
+	}
+	token, err := ParseBotGuardToken(`{"token":"synthetic-snapshot","salt":"SALT","user_agent":"Synthetic/1.0","sec_ch_ua":"\"X\";v=\"1\""}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.Token.IsRetry = 1
+	_, _, err = c.StartGaiaPairing(context.Background(), context.Background(), token)
+	if !errors.Is(err, ErrNoDevicesFound) {
+		t.Fatalf("retry: %v", err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("requests = %d", len(requests))
+	}
+	got := requests[1].GetInner().GetBotGuardToken()
+	if got.GetSnapshot() != "synthetic-snapshot" || string(got.GetSalt()) != "SALT" || got.GetUnknownInt3() != 1 || got.GetIsRetry() != 1 {
+		t.Fatalf("token not sent: %+v", got)
+	}
+	if userAgents[1] != "Synthetic/1.0" || userAgents[0] == "Synthetic/1.0" {
+		t.Fatalf("user agents = %q", userAgents)
+	}
+	if requests[1].GetInner().GetSomeData().GetSomeData() == nil {
+		t.Fatal("refresh key missing from retry")
+	}
+}
+
+func TestPermissionErrorWithoutCode49IsNotAttestation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ContentTypePBLite)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write(attestationErrorBody(t, 0))
+	}))
+	defer server.Close()
+	c, _ := testClientWithServer(server)
+	c.AuthData.SetCookies(map[string]string{"SAPISID": "synthetic"})
+	_, _, err := c.StartGaiaPairing(context.Background(), context.Background(), nil)
+	if errors.Is(err, events.ErrAttestationRequired) || !errors.Is(err, events.ErrCallerNoPermission) {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -105,6 +105,21 @@ be disabled from outside the package.
     `anotherMessageID.messageID`. Every decrypted payload is walked after
     decoding and missing top-level IDs (including `TypingData`) are filled from
     those fields; IDs that are present are left alone.
+13. `events/ready.go`, `http.go`, `pair_google.go`, `botguard.go`,
+    `botguard.js`, `gmproto/authentication.proto`: since about 2026-12-11
+    Google answers `SignInGaia` for some accounts with HTTP 403, type 7 ("The
+    caller does not have permission") and `TachyonError` code 49, asking for a
+    BotGuard attestation. This backports upstream mautrix/gmessages #195
+    (`events.ErrAttestationRequired`, tachyon error class, `BasicErrorResponse`
+    fallback) and the libgm half of #198 (`BotGuardToken` on
+    `SignInGaiaRequest.Inner` field 39, `ParseBotGuardToken`,
+    `BotGuardExtractJS`, and browser headers on the retried request).
+    `botguard.go` and `botguard.js` are upstream's files unchanged.
+    `StartGaiaPairing` takes the token as a third argument (nil on the first
+    attempt; `DoGaiaPairing` passes nil). Header overrides go through
+    `makeProtobufHTTPRequestFull`, which keeps patch 1's `NoRetry`. Upstream's
+    unrelated proto changes from those releases are not included, and
+    `authentication.pb.go` was regenerated from the edited proto only.
 
 ## Known wrong upstream behavior, not fixed here
 

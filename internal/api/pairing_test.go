@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/bridge"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 func pairingRequest(t *testing.T, server *httptest.Server, method, requestPath, token, contentType string, body io.Reader) (int, []byte) {
@@ -123,6 +124,7 @@ func TestPairingCredentialsAreStrictTicketOnlyAndOneUse(t *testing.T) {
 		{name: "unknown field", contentType: "application/json", body: `{"ticket":"` + started.Ticket + `","cookies":{},"unknown":true}`},
 		{name: "multiple values", contentType: "application/json", body: string(pairingCredentialsBody(t, started.Ticket, cookies)) + `{}`},
 		{name: "invalid cookie value", contentType: "application/json", body: `{"ticket":"` + started.Ticket + `","cookies":{"SID":1}}`},
+		{name: "non-string botguard token", contentType: "application/json", body: `{"ticket":"` + started.Ticket + `","cookies":{},"botguard_token":{}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			status, body := pairingRequest(t, server, "POST", "/v1/pairing/credentials", "", test.contentType, strings.NewReader(test.body))
@@ -130,7 +132,11 @@ func TestPairingCredentialsAreStrictTicketOnlyAndOneUse(t *testing.T) {
 		})
 	}
 
-	status, body = pairingRequest(t, server, "POST", "/v1/pairing/credentials", "", "application/json", bytes.NewReader(pairingCredentialsBody(t, started.Ticket, cookies)))
+	withToken, err := json.Marshal(map[string]any{"ticket": started.Ticket, "cookies": cookies, "botguard_token": `{"token":"synthetic","salt":"SALT"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body = pairingRequest(t, server, "POST", "/v1/pairing/credentials", "", "application/json", bytes.NewReader(withToken))
 	requireStatus(t, status, body, http.StatusAccepted)
 	status, body = pairingRequest(t, server, "POST", "/v1/pairing/credentials", "", "application/json", bytes.NewReader(pairingCredentialsBody(t, started.Ticket, cookies)))
 	requireStatus(t, status, body, http.StatusForbidden)
@@ -176,13 +182,16 @@ func TestPairingHelperZIPIsInstallableAndExcludesTests(t *testing.T) {
 		}
 		files[file.Name] = data
 	}
-	for _, required := range []string{"manifest.json", "service-worker.js", "setup.html", "setup.mjs", "setup.css", "core.mjs"} {
+	for _, required := range []string{"manifest.json", "service-worker.js", "setup.html", "setup.mjs", "setup.css", "core.mjs", "botguard.mjs", "botguard.js"} {
 		if len(files[required]) == 0 {
 			t.Errorf("helper ZIP missing %s", required)
 		}
 	}
 	if _, ok := files["core.test.mjs"]; ok {
 		t.Fatal("helper ZIP includes core.test.mjs")
+	}
+	if string(files["botguard.js"]) != libgm.BotGuardExtractJS {
+		t.Fatal("helper botguard.js differs from libgm BotGuardExtractJS; copy third_party/mautrix-gmessages/pkg/libgm/botguard.js")
 	}
 	var manifest struct {
 		ManifestVersion int      `json:"manifest_version"`
@@ -202,12 +211,13 @@ func TestPairingHelperZIPIsInstallableAndExcludesTests(t *testing.T) {
 	if len(files[manifest.Background.ServiceWorker]) == 0 {
 		t.Fatalf("manifest service worker %q missing", manifest.Background.ServiceWorker)
 	}
-	foundCookies := false
+	foundCookies, foundScripting := false, false
 	for _, permission := range manifest.Permissions {
 		foundCookies = foundCookies || permission == "cookies"
+		foundScripting = foundScripting || permission == "scripting"
 	}
-	if !foundCookies {
-		t.Fatal("manifest lacks cookies permission")
+	if !foundCookies || !foundScripting {
+		t.Fatalf("manifest lacks cookies or scripting permission: %v", manifest.Permissions)
 	}
 }
 

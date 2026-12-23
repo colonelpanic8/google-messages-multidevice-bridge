@@ -73,6 +73,8 @@ type Bridge struct {
 	offlineOnly      bool
 	pairingState     PairingState
 	pairCookies      map[string]string
+	pairBotGuard     *botGuardOffer // travels with pairCookies; never persisted
+	attemptBotGuard  *botGuardOffer // handed to the running pairing attempt
 	pairWake         chan struct{}
 	pairCancel       context.CancelFunc
 	pairDone         chan struct{}

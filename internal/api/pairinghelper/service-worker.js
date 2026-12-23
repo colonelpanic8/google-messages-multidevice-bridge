@@ -1,3 +1,4 @@
+import { createBotGuardMinter } from "./botguard.mjs";
 import { pollPairingAgent } from "./core.mjs";
 
 async function ensurePairingAlarm() {
@@ -25,6 +26,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       removePermissions: (request) => chrome.permissions.remove(request),
       getCookie: (details) => chrome.cookies.get(details),
       fetchImpl: fetch,
+      mintBotGuard: createBotGuardMinter(chrome),
     }).catch(() => {});
   });
 });
