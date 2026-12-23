@@ -942,3 +942,199 @@ func TestFillMissingIDsFromNestedFields(t *testing.T) {
 		t.Fatalf("message ids %q %q", m.GetMessageID(), m.GetConversationID())
 	}
 }
+func TestOldGaiaPairingResponseIsIgnoredAndAcked(t *testing.T) {
+	c := testClient()
+	c.skipCount.Store(1)
+
+	const requestID = "active-pair-req"
+	ch := c.sessionHandler.waitResponse(requestID)
+	c.sessionHandler.responseWaitersLock.Lock()
+	c.sessionHandler.gaiaPairingWaiters[gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT] = requestID
+	c.sessionHandler.responseWaitersLock.Unlock()
+
+	staleData, err := proto.Marshal(&gmproto.RPCMessageData{
+		SessionID: "prior-attempt",
+		Action:    gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+		ResponseID:  "stale-resp",
+		BugleRoute:  gmproto.BugleRoute_DataEvent,
+		MessageData: staleData,
+	})
+
+	if got := len(ch); got != 0 {
+		t.Fatalf("stale pairing response delivered to waiter: %d", got)
+	}
+	if got := c.skipCount.Load(); got != 0 {
+		t.Fatalf("skipCount = %d, want 0", got)
+	}
+	c.sessionHandler.ackMapLock.Lock()
+	acks := append([]string(nil), c.sessionHandler.ackMap...)
+	c.sessionHandler.ackMapLock.Unlock()
+	if len(acks) != 1 || acks[0] != "stale-resp" {
+		t.Fatalf("ackMap after stale response = %v, want [stale-resp]", acks)
+	}
+
+	liveData, err := proto.Marshal(&gmproto.RPCMessageData{
+		SessionID: "server-generated",
+		Action:    gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+		ResponseID:  "live-resp",
+		BugleRoute:  gmproto.BugleRoute_DataEvent,
+		MessageData: liveData,
+	})
+
+	select {
+	case got := <-ch:
+		if got.ResponseID != "live-resp" {
+			t.Fatalf("waiter received %q, want live-resp", got.ResponseID)
+		}
+	default:
+		t.Fatal("live pairing response was not delivered to waiter")
+	}
+	c.sessionHandler.ackMapLock.Lock()
+	acks = append([]string(nil), c.sessionHandler.ackMap...)
+	c.sessionHandler.ackMapLock.Unlock()
+	if len(acks) != 2 || acks[0] != "stale-resp" || acks[1] != "live-resp" {
+		t.Fatalf("ackMap after live response = %v, want [stale-resp live-resp]", acks)
+	}
+}
+
+func TestFinishGaiaPairingFlushesQueuedAcks(t *testing.T) {
+	var ackHits atomic.Int32
+	var sendOnce sync.Once
+	sendCalled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/SendMessage"):
+			sendOnce.Do(func() { close(sendCalled) })
+			_, _ = w.Write([]byte("[]"))
+		case strings.HasSuffix(r.URL.Path, "/AckMessages"):
+			ackHits.Add(1)
+			_, _ = w.Write([]byte("[]"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c, _ := loggedInTestClient(server)
+	c.AuthData.SetCookies(map[string]string{"SID": "sid"})
+	c.AuthData.setDestRegID(uuid.New())
+	if _, err := c.lifecycleFor(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+
+	respPayload, err := proto.Marshal(&gmproto.GaiaPairingResponseContainer{
+		FinishErrorType: 13,
+		FinishErrorCode: gmproto.GaiaPairingErrorCode_NOT_LATEST_ATTEMPT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcData, err := proto.Marshal(&gmproto.RPCMessageData{
+		SessionID:       "server-generated-finish",
+		Action:          gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED,
+		UnencryptedData: respPayload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-sendCalled
+		c.HandleRPCMsg(&gmproto.IncomingRPCMessage{
+			ResponseID:  "finish-err-resp",
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageData: rpcData,
+		})
+	}()
+
+	ps := NewPairingSession(primaryDeviceID{RegID: uuid.NewString()})
+	_, err = c.FinishGaiaPairing(context.Background(), ps)
+	wg.Wait()
+	if err == nil || !strings.Contains(err.Error(), "NOT_LATEST_ATTEMPT") {
+		t.Fatalf("FinishGaiaPairing error = %v, want NOT_LATEST_ATTEMPT", err)
+	}
+	if hits := ackHits.Load(); hits != 1 {
+		t.Fatalf("/AckMessages hits = %d, want 1", hits)
+	}
+	c.sessionHandler.ackMapLock.Lock()
+	remaining := len(c.sessionHandler.ackMap)
+	c.sessionHandler.ackMapLock.Unlock()
+	if remaining != 0 {
+		t.Fatalf("ackMap not empty after FinishGaiaPairing: %d", remaining)
+	}
+
+	// Expired caller ctx still flushes while lifecycle.ctx is live.
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.sessionHandler.queueMessageAck("late-ack")
+	c.flushPairingAcks(expiredCtx)
+	if hits := ackHits.Load(); hits != 2 {
+		t.Fatalf("/AckMessages hits after expired ctx fallback = %d, want 2", hits)
+	}
+	c.sessionHandler.ackMapLock.Lock()
+	remaining = len(c.sessionHandler.ackMap)
+	c.sessionHandler.ackMapLock.Unlock()
+	if remaining != 0 {
+		t.Fatalf("ackMap not empty after fallback flush: %d", remaining)
+	}
+
+	// After Disconnect cancels lifecycle.ctx, flushPairingAcks returns without blocking or calling /AckMessages.
+	c.Disconnect()
+	c.sessionHandler.queueMessageAck("after-disconnect")
+	c.flushPairingAcks(expiredCtx)
+	if hits := ackHits.Load(); hits != 2 {
+		t.Fatalf("/AckMessages hits after Disconnect = %d, want 2", hits)
+	}
+	c.sessionHandler.ackMapLock.Lock()
+	remaining = len(c.sessionHandler.ackMap)
+	c.sessionHandler.ackMapLock.Unlock()
+	if remaining != 1 {
+		t.Fatalf("ackMap len after Disconnect = %d, want 1", remaining)
+	}
+}
+
+func TestSendGaiaPairingMessageCancelsWaiterOnTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/SendMessage") {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	c, _ := loggedInTestClient(server)
+	c.AuthData.SetCookies(map[string]string{"SID": "sid"})
+	c.AuthData.setDestRegID(uuid.New())
+
+	sess := NewPairingSession(primaryDeviceID{RegID: uuid.NewString()})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err := c.sendGaiaPairingMessage(ctx, sess, gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT, []byte("init"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sendGaiaPairingMessage error = %v, want context.DeadlineExceeded", err)
+	}
+
+	c.sessionHandler.responseWaitersLock.Lock()
+	waiters := len(c.sessionHandler.responseWaiters)
+	gaiaWaiters := len(c.sessionHandler.gaiaPairingWaiters)
+	c.sessionHandler.responseWaitersLock.Unlock()
+	if waiters != 0 || gaiaWaiters != 0 {
+		t.Fatalf("waiters leaked on timeout: responseWaiters=%d gaiaPairingWaiters=%d", waiters, gaiaWaiters)
+	}
+}
