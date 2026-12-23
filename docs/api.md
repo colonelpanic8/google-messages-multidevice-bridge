@@ -169,6 +169,7 @@ Content-Type: application/json
     "SAPISID": "...",
     "__Secure-1PSIDTS": "optional"
   },
+  "botguard_token": "{\"token\":\"...\",\"salt\":\"...\",\"user_agent\":\"...\"}",
   "enroll_agent": true
 }
 ```
@@ -187,6 +188,15 @@ attempt. An expired ticket transitions to `failed` with `ticket_expired`. A brid
 restart during an active attempt invalidates the in-memory ticket, preserves the last
 saved session, and reports `failed` with `bridge_restarted`. No ticket or Google
 cookies are persisted in the recovery marker.
+
+`botguard_token` is optional: the JSON string returned by libgm's
+`BotGuardExtractJS` run on `messages.google.com` in the signed-in browser, or
+`{"error":"..."}` when the browser could not mint one. It is capped at 16 KiB,
+held in memory for that attempt only, and never persisted. Since December 2026
+Google answers the first `SignInGaia` call for some accounts with HTTP 403 and
+TachyonError code 49; only then does the bridge retry once with this token and
+the minting browser's `User-Agent` and client hints. Without a token, that
+attempt fails with a reason that says to update the helper.
 
 `enroll_agent` is optional. When true, the 202 response contains a fresh
 43-character `agent_token`. The helper stores that token and the bridge origin in

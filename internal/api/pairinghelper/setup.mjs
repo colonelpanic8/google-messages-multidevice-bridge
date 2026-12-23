@@ -1,3 +1,4 @@
+import { createBotGuardMinter } from "./botguard.mjs";
 import {
   GOOGLE_SIGN_IN_URL,
   PairingHelperError,
@@ -57,7 +58,9 @@ connectButton.addEventListener("click", async () => {
   ticketInput.value = "";
   connectButton.disabled = true;
   signInButton.disabled = true;
-  setStatus("Requesting access for this one handoff…");
+  setStatus(
+    "Requesting access for this one handoff, then running Google's browser check (a Messages tab opens briefly)…",
+  );
 
   try {
     const keepBackground = backgroundRecovery.checked;
@@ -70,6 +73,7 @@ connectButton.addEventListener("click", async () => {
       fetchImpl: fetch,
       enrollAgent: keepBackground,
       retainPermissions: keepBackground,
+      mintBotGuard: createBotGuardMinter(chrome),
     });
     if (keepBackground) {
       await chrome.storage.local.set({
