@@ -47,7 +47,7 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 			filtered = filtered[:limit]
 		}
 		book.Contacts = filtered
-		writeJSON(w, book)
+		writeLargeJSON(w, r, book)
 	})
 	mux.HandleFunc("POST /v1/conversations", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -168,7 +168,7 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"jobs": jobs, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"jobs": jobs, "cursor": cursor})
 	})
 	mux.HandleFunc("POST /v1/history/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		job, err := b.Store.PauseHistory(r.PathValue("id"))

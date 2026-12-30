@@ -3,11 +3,17 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/model"
+	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/store"
 )
 
 func TestAssetCompressionAndRevalidation(t *testing.T) {
@@ -99,6 +105,48 @@ func TestAcceptsGzip(t *testing.T) {
 	} {
 		if got := acceptsGzip(header); got != want {
 			t.Errorf("%q: got %v, want %v", header, got, want)
+		}
+	}
+}
+
+func TestListResponsesCompressAndOutboxOmitsConfirmed(t *testing.T) {
+	b, server := fixture(t)
+	for i := range 40 {
+		state := "confirmed"
+		if i == 0 {
+			state = "rejected"
+		}
+		id := fmt.Sprintf("send-%02d", i)
+		data, _ := json.Marshal(model.Outbox{Schema: 1, ID: id, State: state})
+		if _, err := b.Store.Append(store.Event{Type: "outbox", EntityID: id, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]int{"/v1/outbox": 40, "/v1/outbox?confirmed=0": 1} {
+		for _, encoding := range []string{"gzip", "identity"} {
+			req, _ := http.NewRequest("GET", server.URL+path, nil)
+			req.Header.Set("Authorization", "Bearer test-token")
+			req.Header.Set("Accept-Encoding", encoding)
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body io.Reader = resp.Body
+			compressed := resp.Header.Get("Content-Encoding") == "gzip"
+			if compressed != (encoding == "gzip" && want == 40) {
+				t.Fatalf("%s with %s: compressed=%v", path, encoding, compressed)
+			}
+			if compressed {
+				if body, err = gzip.NewReader(resp.Body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out struct{ Outbox []model.Outbox }
+			err = json.NewDecoder(body).Decode(&out)
+			resp.Body.Close()
+			if err != nil || len(out.Outbox) != want {
+				t.Fatalf("%s: %d records, %v", path, len(out.Outbox), err)
+			}
 		}
 	}
 }

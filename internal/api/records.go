@@ -118,7 +118,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 		if limit > 0 && len(convs) > limit {
 			convs = convs[:limit]
 		}
-		writeJSON(w, map[string]any{"conversations": convs, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"conversations": convs, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, ok := pageLimit(w, r)
@@ -146,7 +146,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 		if more {
 			next = messages[len(messages)-1].ID
 		}
-		writeJSON(w, map[string]any{"messages": messages, "cursor": cursor, "next_before": next})
+		writeLargeJSON(w, r, map[string]any{"messages": messages, "cursor": cursor, "next_before": next})
 	})
 	mux.HandleFunc("GET /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, ok := pageLimit(w, r)
@@ -183,7 +183,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"messages": messages, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"messages": messages, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
 		// Confirmed sends are part of the message history, and outnumber
@@ -209,7 +209,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"outbox": records, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"outbox": records, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		o, err := b.Store.Outbox(r.PathValue("id"))
