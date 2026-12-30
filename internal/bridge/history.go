@@ -65,7 +65,7 @@ func (b *Bridge) historyOne(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	raw, err := b.Store.Latest("history")
+	raw, err := b.Store.Queued("history")
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (b *Bridge) historyOne(ctx context.Context) error {
 		if err = json.Unmarshal(data, &job); err != nil {
 			return err
 		}
-		if job.State == "queued" && !job.RetryAt.After(time.Now()) {
+		if !job.RetryAt.After(time.Now()) {
 			jobs = append(jobs, job)
 		}
 	}

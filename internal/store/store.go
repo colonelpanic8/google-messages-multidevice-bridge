@@ -66,6 +66,9 @@ func Open(path string, key []byte) (*Store, error) {
 		if err := s.ensureMessageIndex(tx); err != nil {
 			return err
 		}
+		if err := s.rebuildQueuedIndex(tx); err != nil {
+			return err
+		}
 		if err := s.ensureConversationPreviews(tx); err != nil {
 			return err
 		}
@@ -309,6 +312,11 @@ func (s *Store) appendTx(tx *bolt.Tx, event Event) (bool, error) {
 	}
 	if event.Type == "message" {
 		if err = s.indexMessage(tx, event.Data, replaced); err != nil {
+			return false, err
+		}
+	}
+	if event.Type == "outbox" || event.Type == "history" {
+		if err = indexQueued(tx, []byte(key), event.Data); err != nil {
 			return false, err
 		}
 	}

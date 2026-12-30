@@ -44,6 +44,69 @@ func (s *Store) Latest(kind string) ([]json.RawMessage, error) {
 	})
 	return result, err
 }
+
+// queuedBucket names the outbox and history records waiting for a worker, so
+// polling for work does not read every operation ever made.
+const queuedBucket = "queued"
+
+func indexQueued(tx *bolt.Tx, key, data []byte) error {
+	var record struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return err
+	}
+	if record.State == "queued" {
+		return tx.Bucket([]byte(queuedBucket)).Put(key, []byte{})
+	}
+	return tx.Bucket([]byte(queuedBucket)).Delete(key)
+}
+
+// rebuildQueuedIndex runs at every open: a version without the index may have
+// written since, and a queued message missing from it would never be sent.
+func (s *Store) rebuildQueuedIndex(tx *bolt.Tx) error {
+	if tx.Bucket([]byte(queuedBucket)) != nil {
+		if err := tx.DeleteBucket([]byte(queuedBucket)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.CreateBucket([]byte(queuedBucket)); err != nil {
+		return err
+	}
+	for _, kind := range []string{"history:", "outbox:"} {
+		prefix := []byte(kind)
+		c := tx.Bucket([]byte("latest")).Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			plain, err := s.decrypt(v, string(k))
+			if err != nil {
+				return err
+			}
+			if err = indexQueued(tx, k, plain); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Queued returns the outbox or history records waiting to be worked on.
+func (s *Store) Queued(kind string) ([]json.RawMessage, error) {
+	var result []json.RawMessage
+	err := s.db.View(func(tx *bolt.Tx) error {
+		latest := tx.Bucket([]byte("latest"))
+		c := tx.Bucket([]byte(queuedBucket)).Cursor()
+		prefix := []byte(kind + ":")
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			plain, err := s.decrypt(latest.Get(k), string(k))
+			if err != nil {
+				return err
+			}
+			result = append(result, plain)
+		}
+		return nil
+	})
+	return result, err
+}
 func (s *Store) Record(kind, id string) (json.RawMessage, error) {
 	return s.get("latest", kind+":"+id)
 }
