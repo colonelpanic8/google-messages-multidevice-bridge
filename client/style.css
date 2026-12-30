@@ -1465,8 +1465,11 @@ button.reaction:hover {
 .chips {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  max-height: 232px;
   padding: 0 8px 6px;
+  overflow-y: auto;
 }
 .chips:empty {
   display: none;
@@ -1484,6 +1487,35 @@ button.reaction:hover {
 .chip.total {
   border: 0;
   color: var(--on-surface-variant);
+}
+.draft-image {
+  position: relative;
+  flex: none;
+}
+.draft-image-view {
+  display: block;
+  min-width: 56px;
+  height: 88px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-container);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.draft-image canvas {
+  display: block;
+  height: 88px;
+}
+.draft-image .chip-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+}
+.draft-image .chip-remove:hover:not(:disabled) {
+  background: rgb(0 0 0 / 80%);
 }
 .compose-row {
   display: flex;

@@ -42,6 +42,25 @@ export default async function checkUploads(page) {
     "client/icons/icon-192.png",
     "client/icons/favicon-32.png",
   ]);
+  const draftImages = page.locator("#selected-attachments canvas");
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll("#selected-attachments canvas").length === 2,
+  );
+  assert(
+    await draftImages.first().evaluate((canvas) => {
+      const { data } = canvas
+        .getContext("2d")
+        .getImageData(0, 0, canvas.width, canvas.height);
+      return canvas.height <= 176 && data.some((value) => value);
+    }),
+    "An attached image should show a small preview",
+  );
+  await page.getByRole("button", { name: "View icon-192.png" }).press("Enter");
+  await page.waitForFunction(
+    () => document.getElementById("image-viewer").naturalWidth === 192,
+  );
+  await page.keyboard.press("Escape");
   await picker.setInputFiles("client/icons/icon-512.png");
   await page
     .getByRole("button", { name: "Remove icon-512.png" })
@@ -58,6 +77,12 @@ export default async function checkUploads(page) {
       }),
     );
   });
+  await page.getByText("dropped.png (4 B)").waitFor();
+  assert(
+    (await page.getByRole("button", { name: "View dropped.png" }).count()) ===
+      0,
+    "An image that cannot be drawn should fall back to its name",
+  );
   await page.getByRole("button", { name: "Remove dropped.png" }).press("Enter");
   await draft.evaluate(
     (input, bytes) => {
