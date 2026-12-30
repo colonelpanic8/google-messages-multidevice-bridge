@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -185,7 +186,25 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 		writeJSON(w, map[string]any{"messages": messages, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
-		records, cursor, err := b.Store.Snapshot("outbox")
+		// Confirmed sends are part of the message history, and outnumber
+		// everything still worth showing.
+		skipConfirmed := r.URL.Query().Get("confirmed") == "0"
+		records := make([]json.RawMessage, 0)
+		cursor, err := b.Store.EachLatest("outbox", func(raw json.RawMessage) error {
+			if skipConfirmed {
+				var o struct {
+					State string `json:"state"`
+				}
+				if err := json.Unmarshal(raw, &o); err != nil {
+					return err
+				}
+				if o.State == "confirmed" {
+					return nil
+				}
+			}
+			records = append(records, bytes.Clone(raw))
+			return nil
+		})
 		if err != nil {
 			apiError(w, err)
 			return

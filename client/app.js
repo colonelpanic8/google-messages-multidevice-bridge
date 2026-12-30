@@ -433,7 +433,7 @@ function loadAll({ track = (key, work) => work({}) } = {}) {
     const [st, cs, os, hs] = await Promise.all([
       fetchStep("status", "/v1/status"),
       fetchStep("conversations", "/v1/conversations"),
-      fetchStep("outbox", "/v1/outbox"),
+      fetchStep("outbox", "/v1/outbox?confirmed=0"),
       fetchStep("history", "/v1/history").catch((error) => ({ error })),
     ]);
     if (requestGeneration !== generation) return;

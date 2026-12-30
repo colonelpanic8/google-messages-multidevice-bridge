@@ -39,7 +39,7 @@ commit time. Unknown normalized Google status strings must remain displayable.
 | `POST /v1/conversations/{id}/typing`                                | Send an immediate, non-durable typing update; returns 204                                      |
 | `POST /v1/conversations/{id}/read`                                  | Send an immediate, explicit read receipt; returns 204                                          |
 | `POST /v1/uploads?name={filename}`                                  | Store one encrypted local upload from the raw request body; returns 201                        |
-| `GET /v1/outbox`                                                    | Durable operation records and snapshot `cursor`                                                |
+| `GET /v1/outbox`                                                    | Durable operation records and snapshot `cursor`; `confirmed=0` omits confirmed sends            |
 | `GET /v1/outbox/{idempotency_key}`                                  | One durable operation record                                                                   |
 | `POST /v1/messages`                                                 | Queue a durable text and/or attachment message                                                 |
 | `POST /v1/outbox/{idempotency_key}/cancel`                          | Cancel only while queued; returns 409 after an attempt starts                                  |

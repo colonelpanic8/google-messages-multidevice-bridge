@@ -29,20 +29,33 @@ func (s *Store) Watermark() (uint64, error) {
 	return n, err
 }
 func (s *Store) Latest(kind string) ([]json.RawMessage, error) {
-	result := make([]json.RawMessage, 0)
+	result, _, err := s.Snapshot(kind)
+	return result, err
+}
+
+// EachLatest visits the latest record of every entity of a kind without holding
+// them all in memory, and returns the event watermark they were read at. visit
+// must not write to the store or keep the record, whose buffer is reused.
+func (s *Store) EachLatest(kind string, visit func(json.RawMessage) error) (uint64, error) {
+	var watermark uint64
 	err := s.db.View(func(tx *bolt.Tx) error {
+		watermark = tx.Bucket([]byte("events")).Sequence()
 		c := tx.Bucket([]byte("latest")).Cursor()
 		prefix := []byte(kind + ":")
+		var buffer []byte
 		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			plain, err := s.decrypt(v, string(k))
+			plain, err := s.decryptInto(buffer, v, string(k))
 			if err != nil {
 				return err
 			}
-			result = append(result, json.RawMessage(plain))
+			buffer = plain
+			if err = visit(plain); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
-	return result, err
+	return watermark, err
 }
 
 // queuedBucket names the outbox and history records waiting for a worker, so
