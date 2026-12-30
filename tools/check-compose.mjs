@@ -5,16 +5,22 @@ export default async function checkCompose(page) {
   };
   await page.setViewportSize({ width: 1280, height: 900 });
   const input = page.getByRole("textbox", { name: "Message", exact: true });
-  const height = () => input.evaluate((node) => node.clientHeight);
+  // The composer resizes on the frame after its text changes.
+  const height = () =>
+    input.evaluate(
+      (node) =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => resolve(node.clientHeight)),
+          ),
+        ),
+    );
   const scrollable = () =>
     input.evaluate((node) => getComputedStyle(node).overflowY === "auto");
   const scrollsSideways = () =>
     input.evaluate((node) => getComputedStyle(node).overflowX !== "hidden");
   const fill = async (value) => {
     await input.fill(value);
-    await input.evaluate(
-      () => new Promise((resolve) => requestAnimationFrame(resolve)),
-    );
     return height();
   };
 
@@ -28,7 +34,7 @@ export default async function checkCompose(page) {
     .getByRole("menuitem", { name: "Go to start of conversation" })
     .click();
   await page.waitForFunction(
-    () => document.getElementById("rows").children.length === 3000,
+    () => document.getElementById("rows").dataset.count === "3000",
   );
 
   assert((await fill("")) === 48, "Empty composer should be one line");
