@@ -1039,8 +1039,11 @@ function reportUnread() {
 // --- Thread -----------------------------------------------------------------
 
 const MEDIA_PREVIEWS = "img.preview, audio.preview, video.preview";
+// Media stays loaded for rows scrolled out of the thread up to this many bytes.
+const PREVIEW_CACHE_BYTES = 64 * 1024 * 1024;
 const previewCache = new Map();
 const resolvedPreviews = new Map();
+const imageSizes = new Map();
 let previewAbort = new AbortController();
 let viewedPreview;
 const previewObserver =
@@ -1064,6 +1067,31 @@ function clearPreviews() {
     pending.then((url) => URL.revokeObjectURL(url)).catch(() => {});
   previewCache.clear();
   resolvedPreviews.clear();
+  imageSizes.clear();
+}
+// Moves the preview to the end of the map, which is ordered by last use.
+function loadedPreview(id) {
+  const preview = resolvedPreviews.get(id);
+  if (!preview) return undefined;
+  resolvedPreviews.delete(id);
+  resolvedPreviews.set(id, preview);
+  return preview.url;
+}
+function trimPreviews(incoming) {
+  let total = incoming;
+  for (const { size } of resolvedPreviews.values()) total += size;
+  if (total <= PREVIEW_CACHE_BYTES) return;
+  const used = new Set([viewedPreview?.fullID]);
+  for (const media of $("rows").querySelectorAll(MEDIA_PREVIEWS))
+    used.add(media.dataset.attachmentId);
+  for (const [id, { url, size }] of resolvedPreviews) {
+    if (used.has(id) || $("image-viewer").src === url) continue;
+    URL.revokeObjectURL(url);
+    resolvedPreviews.delete(id);
+    previewCache.delete(id);
+    total -= size;
+    if (total <= PREVIEW_CACHE_BYTES) return;
+  }
 }
 function unobservePreviews(node) {
   for (const media of node.querySelectorAll(MEDIA_PREVIEWS))
@@ -1099,7 +1127,10 @@ function previewURL(id, mime) {
         const url = URL.createObjectURL(
           mime && blob.type !== mime ? new Blob([blob], { type: mime }) : blob,
         );
-        if (previewCache.get(id) === pending) resolvedPreviews.set(id, url);
+        if (previewCache.get(id) === pending) {
+          trimPreviews(blob.size);
+          resolvedPreviews.set(id, { url, size: blob.size });
+        }
         return url;
       })
       .catch((error) => {
@@ -1165,8 +1196,19 @@ function renderAttachment(message, index, readOnly) {
     rowData.set(img, { message, index, readOnly });
     img.onerror = () =>
       bubble.replaceWith(renderFileAttachment(attachment, readOnly));
+    img.onload = () => {
+      imageSizes.set(attachment.id, [img.naturalWidth, img.naturalHeight]);
+      img.style.width = img.style.aspectRatio = "";
+    };
     bubble.append(img);
-    const cached = resolvedPreviews.get(attachment.id);
+    const cached = loadedPreview(attachment.id);
+    // Hold the space of an image that has to load again, or the thread jumps.
+    const size = !cached && imageSizes.get(attachment.id);
+    if (size) {
+      const [width, height] = size;
+      img.style.width = `${Math.min(width, (360 * width) / height)}px`;
+      img.style.aspectRatio = `${width} / ${height}`;
+    }
     if (cached) img.src = cached;
     else if (previewObserver) previewObserver.observe(img);
     else void loadPreview(img);
@@ -1230,7 +1272,7 @@ function renderVideo(attachment, readOnly) {
     if (width && height && !bubble.contains(document.fullscreenElement))
       bubble.style.containIntrinsicSize = `${width}px ${height}px`;
   }).observe(bubble);
-  const cached = resolvedPreviews.get(attachment.id);
+  const cached = loadedPreview(attachment.id);
   if (cached) video.src = cached;
   else if (previewObserver) previewObserver.observe(video);
   else void loadPreview(video);
@@ -1277,7 +1319,7 @@ function renderFileAttachment(attachment, readOnly) {
   if (playable) {
     const audio = previewPlayer("audio", attachment);
     info.append(audio);
-    const cached = resolvedPreviews.get(attachment.id);
+    const cached = loadedPreview(attachment.id);
     if (cached) audio.src = cached;
     else if (previewObserver) previewObserver.observe(audio);
     else void loadPreview(audio);

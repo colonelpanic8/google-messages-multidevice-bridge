@@ -29,7 +29,7 @@ const originalListRender = renderList;
 renderList = () => { measurements.lists++; const start = performance.now(); originalListRender(); measurements.lastListMilliseconds = performance.now() - start; };
 window.performanceFixture = {
   measurements, renderThread, applyEvent, select, loadAll, revoked,
-  previews: () => previewCache.size,
+  previews: () => previewCache.size, previewURL, trimPreviews,
   message: () => threads.get(selected).messages.get("long-1500"),
 };`,
     });
@@ -177,6 +177,17 @@ window.performanceFixture = {
       .locator("#rows .preview")
       .evaluateAll((nodes) => nodes.map((node) => node.src));
     await page.evaluate(() =>
+      window.performanceFixture.trimPreviews(Number.MAX_SAFE_INTEGER),
+    );
+    assert(
+      await page.evaluate(
+        (urls) =>
+          !urls.some((url) => window.performanceFixture.revoked.has(url)),
+        previewURLs,
+      ),
+      "Trimming the media cache must spare media in the thread",
+    );
+    await page.evaluate(() =>
       window.performanceFixture.select("synthetic-group"),
     );
     await page.waitForFunction(
@@ -189,6 +200,17 @@ window.performanceFixture = {
         previewURLs,
       ),
       "Leaving a conversation must revoke every media preview URL",
+    );
+    assert(
+      await page.evaluate(async () => {
+        const f = window.performanceFixture;
+        const url = await f.previewURL("a".repeat(64), "image/png");
+        f.trimPreviews(1024);
+        const kept = !f.revoked.has(url);
+        f.trimPreviews(Number.MAX_SAFE_INTEGER);
+        return kept && f.revoked.has(url) && f.previews() === 0;
+      }),
+      "Media out of the thread must be released once the cache is full",
     );
   }
   const list = await page.evaluate(async () => {
