@@ -395,8 +395,8 @@ returns `{"messages":[…],"cursor":N}`, newest first. `q` is a case-insensitive
 substring of the text or subject, `since` an RFC 3339 time, `direction` `incoming`
 or `outgoing`, and `limit` 1–500 (default 100). `conversation_id` restricts the
 search to one conversation's whole stored history and returns 404 for an unknown
-conversation. Otherwise, with `since`, only conversations updated since then are
-read, so polling a recent window stays cheap. Every event after `cursor` covers
+conversation. With `since`, only messages from then on are read, so polling a recent
+window stays cheap. Every event after `cursor` covers
 what the response may have missed, which lets a client wait for a new match by
 replaying `/v1/events` from it.
 

@@ -2,9 +2,11 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/model"
@@ -306,42 +308,156 @@ func messageIndexKey(conversationID, messageID string) []byte {
 	return []byte(conversationID + "\x00" + messageID)
 }
 
-func indexMessage(tx *bolt.Tx, data []byte) error {
-	var m struct {
-		ID             string `json:"id"`
-		ConversationID string `json:"conversation_id"`
+// indexMessage files a message under its conversation. The entry holds the
+// message's encrypted time, so a page can be ordered without decoding every
+// message in the conversation. previous is the snapshot being replaced, if any:
+// the phone occasionally moves a message to another conversation.
+func (s *Store) indexMessage(tx *bolt.Tx, data, previous []byte) error {
+	type header struct {
+		ID             string    `json:"id"`
+		ConversationID string    `json:"conversation_id"`
+		Time           time.Time `json:"time"`
 	}
+	var m, old header
 	if err := json.Unmarshal(data, &m); err != nil {
 		return err
 	}
 	if m.ID == "" || m.ConversationID == "" {
 		return nil
 	}
-	return tx.Bucket([]byte(messageIndexBucket)).Put(messageIndexKey(m.ConversationID, m.ID), []byte{})
+	if previous != nil && json.Unmarshal(previous, &old) == nil && old.ConversationID != "" && old.ConversationID != m.ConversationID {
+		if err := tx.Bucket([]byte(messageIndexBucket)).Delete(messageIndexKey(old.ConversationID, m.ID)); err != nil {
+			return err
+		}
+	}
+	key := messageIndexKey(m.ConversationID, m.ID)
+	value := make([]byte, 12)
+	binary.BigEndian.PutUint64(value, uint64(m.Time.Unix()))
+	binary.BigEndian.PutUint32(value[8:], uint32(m.Time.Nanosecond()))
+	return tx.Bucket([]byte(messageIndexBucket)).Put(key, s.encrypt(value, recordContext(messageIndexBucket, string(key))))
 }
 
-// ensureMessageIndex builds the conversation index for stores created before
-// it existed. A message never moves between conversations, so the index only
-// ever grows.
+// ensureMessageIndex completes the conversation index for stores written by
+// versions that had no index or left the time out of it. Entries without a time
+// are filed again from their messages, which drops those left behind in a
+// conversation the message has since moved out of.
 func (s *Store) ensureMessageIndex(tx *bolt.Tx) error {
-	if tx.Bucket([]byte(messageIndexBucket)) != nil {
-		return nil
+	latest := tx.Bucket([]byte("latest"))
+	index := tx.Bucket([]byte(messageIndexBucket))
+	var missing []string
+	if index != nil {
+		var untimed [][]byte
+		if err := index.ForEach(func(k, v []byte) error {
+			if len(v) == 0 {
+				_, id, _ := bytes.Cut(k, []byte{0})
+				missing = append(missing, "message:"+string(id))
+				untimed = append(untimed, bytes.Clone(k))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range untimed {
+			if err := index.Delete(k); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := tx.CreateBucket([]byte(messageIndexBucket)); err != nil {
+			return err
+		}
+		c := latest.Cursor()
+		prefix := []byte("message:")
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			missing = append(missing, string(k))
+		}
 	}
-	if _, err := tx.CreateBucket([]byte(messageIndexBucket)); err != nil {
-		return err
-	}
-	c := tx.Bucket([]byte("latest")).Cursor()
-	prefix := []byte("message:")
-	for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-		plain, err := s.decrypt(v, string(k))
+	for _, key := range missing {
+		v := latest.Get([]byte(key))
+		if v == nil {
+			continue
+		}
+		plain, err := s.decrypt(v, key)
 		if err != nil {
 			return err
 		}
-		if err := indexMessage(tx, plain); err != nil {
+		if err := s.indexMessage(tx, plain, nil); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// MessageQuery selects stored messages. Empty fields select everything.
+type MessageQuery struct {
+	ConversationID string
+	// Before is the ID of the message to continue after, towards older ones.
+	Before string
+	Since  time.Time
+}
+
+// WalkMessages visits matching messages newest first, decrypting each only as
+// it is reached, until visit returns false. It returns the event watermark they
+// were read at, or ErrNotFound for an unknown Before. visit must not write to
+// the store or keep the record's data, whose buffer is reused.
+func (s *Store) WalkMessages(q MessageQuery, visit func(SnapshotRecord) (bool, error)) (uint64, error) {
+	type entry struct {
+		id      []byte
+		seconds int64
+		nanos   uint32
+	}
+	var watermark uint64
+	err := s.db.View(func(tx *bolt.Tx) error {
+		watermark = tx.Bucket([]byte("events")).Sequence()
+		var prefix, buffer []byte
+		if q.ConversationID != "" {
+			prefix = messageIndexKey(q.ConversationID, "")
+		}
+		var entries []entry
+		c := tx.Bucket([]byte(messageIndexBucket)).Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			at, err := s.decryptInto(buffer, v, recordContext(messageIndexBucket, string(k)))
+			if err != nil {
+				return err
+			}
+			buffer = at
+			seconds, nanos := int64(binary.BigEndian.Uint64(at)), binary.BigEndian.Uint32(at[8:])
+			if !q.Since.IsZero() && time.Unix(seconds, int64(nanos)).Before(q.Since) {
+				continue
+			}
+			_, id, _ := bytes.Cut(k, []byte{0})
+			entries = append(entries, entry{id, seconds, nanos})
+		}
+		slices.SortFunc(entries, func(a, b entry) int {
+			return cmp.Or(cmp.Compare(b.seconds, a.seconds), cmp.Compare(b.nanos, a.nanos), bytes.Compare(b.id, a.id))
+		})
+		if q.Before != "" {
+			at := slices.IndexFunc(entries, func(e entry) bool { return string(e.id) == q.Before })
+			if at < 0 {
+				return ErrNotFound
+			}
+			entries = entries[at+1:]
+		}
+		latest := tx.Bucket([]byte("latest"))
+		for _, e := range entries {
+			key := "message:" + string(e.id)
+			v := latest.Get([]byte(key))
+			if v == nil {
+				continue
+			}
+			plain, err := s.decryptInto(buffer, v, key)
+			if err != nil {
+				return err
+			}
+			buffer = plain
+			more, err := visit(SnapshotRecord{Data: plain, Current: entityCurrentTx(tx, "message", string(e.id))})
+			if err != nil || !more {
+				return err
+			}
+		}
+		return nil
+	})
+	return watermark, err
 }
 
 // ConversationMessages lists the stored messages of one conversation using the

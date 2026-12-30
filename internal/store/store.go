@@ -107,11 +107,16 @@ func (s *Store) encrypt(data []byte, context string) []byte {
 }
 
 func (s *Store) decrypt(data []byte, context string) ([]byte, error) {
+	return s.decryptInto(nil, data, context)
+}
+
+// decryptInto is decrypt reusing buffer's storage when it is large enough.
+func (s *Store) decryptInto(buffer, data []byte, context string) ([]byte, error) {
 	n := s.cipher.NonceSize()
 	if len(data) < n {
 		return nil, errors.New("truncated encrypted record")
 	}
-	return s.cipher.Open(nil, data[:n], data[n:], []byte(context))
+	return s.cipher.Open(buffer[:0], data[:n], data[n:], []byte(context))
 }
 
 func (s *Store) SaveSession(data []byte) error {
@@ -276,12 +281,13 @@ func (s *Store) appendTx(tx *bolt.Tx, event Event) (bool, error) {
 	event.Data = canonical.Bytes()
 	latest := tx.Bucket([]byte("latest"))
 	key := event.Type + ":" + event.EntityID
+	var replaced []byte
 	if previous := latest.Get([]byte(key)); previous != nil {
-		plain, err := s.decrypt(previous, key)
-		if err != nil {
+		var err error
+		if replaced, err = s.decrypt(previous, key); err != nil {
 			return false, err
 		}
-		if bytes.Equal(plain, event.Data) {
+		if bytes.Equal(replaced, event.Data) {
 			return false, nil
 		}
 	}
@@ -302,7 +308,7 @@ func (s *Store) appendTx(tx *bolt.Tx, event Event) (bool, error) {
 		return false, err
 	}
 	if event.Type == "message" {
-		if err = indexMessage(tx, event.Data); err != nil {
+		if err = s.indexMessage(tx, event.Data, replaced); err != nil {
 			return false, err
 		}
 	}
