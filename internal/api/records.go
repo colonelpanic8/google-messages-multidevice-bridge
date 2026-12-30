@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -117,7 +118,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 		if limit > 0 && len(convs) > limit {
 			convs = convs[:limit]
 		}
-		writeJSON(w, map[string]any{"conversations": convs, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"conversations": convs, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, ok := pageLimit(w, r)
@@ -128,29 +129,14 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 			apiError(w, err)
 			return
 		}
-		raw, cursor, err := b.Store.ConversationMessages(r.PathValue("id"))
+		messages, cursor, err := newestMessages(b, store.MessageQuery{ConversationID: r.PathValue("id"), Before: r.URL.Query().Get("before")}, limit+1, nil)
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "unknown before message", http.StatusBadRequest)
+			return
+		}
 		if err != nil {
 			apiError(w, err)
 			return
-		}
-		messages, err := newestMessages(b, raw)
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		if before := r.URL.Query().Get("before"); before != "" {
-			found := -1
-			for i, m := range messages {
-				if m.ID == before {
-					found = i
-					break
-				}
-			}
-			if found < 0 {
-				http.Error(w, "unknown before message", http.StatusBadRequest)
-				return
-			}
-			messages = messages[found+1:]
 		}
 		more := len(messages) > limit
 		if more {
@@ -160,7 +146,7 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 		if more {
 			next = messages[len(messages)-1].ID
 		}
-		writeJSON(w, map[string]any{"messages": messages, "cursor": cursor, "next_before": next})
+		writeLargeJSON(w, r, map[string]any{"messages": messages, "cursor": cursor, "next_before": next})
 	})
 	mux.HandleFunc("GET /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, ok := pageLimit(w, r)
@@ -182,47 +168,48 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 			return
 		}
 		q := strings.ToLower(strings.TrimSpace(query.Get("q")))
-		var raw []store.SnapshotRecord
-		var cursor uint64
-		var err error
-		if id := query.Get("conversation_id"); id != "" {
-			if _, err = b.Store.Record("conversation", id); err == nil {
-				raw, cursor, err = b.Store.ConversationMessages(id)
+		id := query.Get("conversation_id")
+		if id != "" {
+			if _, err := b.Store.Record("conversation", id); err != nil {
+				apiError(w, err)
+				return
 			}
-		} else {
-			raw, cursor, err = recentMessageRecords(b.Store, since)
 		}
+		messages, cursor, err := newestMessages(b, store.MessageQuery{ConversationID: id, Since: since}, limit, func(m *model.Message) bool {
+			return !m.Deleted && (direction == "" || m.Direction == direction) &&
+				(q == "" || strings.Contains(strings.ToLower(m.Text), q) || strings.Contains(strings.ToLower(m.Subject), q))
+		})
 		if err != nil {
 			apiError(w, err)
 			return
 		}
-		all, err := newestMessages(b, raw)
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		messages := make([]model.Message, 0, limit)
-		for _, m := range all {
-			if m.Time.Before(since) || m.Deleted || direction != "" && m.Direction != direction {
-				continue
-			}
-			if q != "" && !strings.Contains(strings.ToLower(m.Text), q) && !strings.Contains(strings.ToLower(m.Subject), q) {
-				continue
-			}
-			if len(messages) == limit {
-				break
-			}
-			messages = append(messages, m)
-		}
-		writeJSON(w, map[string]any{"messages": messages, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"messages": messages, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
-		records, cursor, err := b.Store.Snapshot("outbox")
+		// Confirmed sends are part of the message history, and outnumber
+		// everything still worth showing.
+		skipConfirmed := r.URL.Query().Get("confirmed") == "0"
+		records := make([]json.RawMessage, 0)
+		cursor, err := b.Store.EachLatest("outbox", func(raw json.RawMessage) error {
+			if skipConfirmed {
+				var o struct {
+					State string `json:"state"`
+				}
+				if err := json.Unmarshal(raw, &o); err != nil {
+					return err
+				}
+				if o.State == "confirmed" {
+					return nil
+				}
+			}
+			records = append(records, bytes.Clone(raw))
+			return nil
+		})
 		if err != nil {
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"outbox": records, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"outbox": records, "cursor": cursor})
 	})
 	mux.HandleFunc("GET /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		o, err := b.Store.Outbox(r.PathValue("id"))
@@ -296,54 +283,25 @@ func registerRecords(mux *http.ServeMux, b *bridge.Bridge) {
 	})
 }
 
-// recentMessageRecords narrows the scan to conversations updated since since,
-// because a conversation's updated time never precedes its newest message.
-func recentMessageRecords(s *store.Store, since time.Time) ([]store.SnapshotRecord, uint64, error) {
-	if since.IsZero() {
-		return s.SnapshotCurrent("message")
-	}
-	conversations, cursor, err := s.SnapshotCurrent("conversation")
-	if err != nil {
-		return nil, 0, err
-	}
-	var result []store.SnapshotRecord
-	for _, record := range conversations {
-		var c model.Conversation
-		if err := json.Unmarshal(record.Data, &c); err != nil {
-			return nil, 0, err
-		}
-		if c.Updated.Before(since) {
-			continue
-		}
-		raw, _, err := s.ConversationMessages(c.ID)
-		if err != nil {
-			return nil, 0, err
-		}
-		result = append(result, raw...)
-	}
-	return result, cursor, nil
-}
-
-// newestMessages decodes stored messages newest first, leaving out the empty
-// protocol records WhatsApp stores alongside real messages.
-func newestMessages(b *bridge.Bridge, raw []store.SnapshotRecord) ([]model.Message, error) {
-	messages := make([]model.Message, 0, len(raw))
-	for _, record := range raw {
+// newestMessages decodes up to limit stored messages that satisfy keep, newest
+// first, leaving out the empty protocol records WhatsApp stores alongside real
+// messages.
+func newestMessages(b *bridge.Bridge, query store.MessageQuery, limit int, keep func(*model.Message) bool) ([]model.Message, uint64, error) {
+	messages := make([]model.Message, 0)
+	whatsapp := b.Network() == "whatsapp"
+	cursor, err := b.Store.WalkMessages(query, func(record store.SnapshotRecord) (bool, error) {
 		var m model.Message
 		if err := json.Unmarshal(record.Data, &m); err != nil {
-			return nil, err
+			return false, err
 		}
 		m.ReadOnly = !record.Current
-		if b.Network() == "whatsapp" && !m.Deleted && m.Text == "" && len(m.Attachments) == 0 {
-			continue
+		if whatsapp && !m.Deleted && m.Text == "" && len(m.Attachments) == 0 {
+			return true, nil
 		}
-		messages = append(messages, m)
-	}
-	sort.Slice(messages, func(i, j int) bool {
-		if messages[i].Time.Equal(messages[j].Time) {
-			return messages[i].ID > messages[j].ID
+		if keep == nil || keep(&m) {
+			messages = append(messages, m)
 		}
-		return messages[i].Time.After(messages[j].Time)
+		return len(messages) < limit, nil
 	})
-	return messages, nil
+	return messages, cursor, err
 }

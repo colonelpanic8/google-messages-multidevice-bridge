@@ -223,9 +223,9 @@ origin is refused at the preflight and again on the request itself.
 
 The web app can create conversations from E.164 phone numbers, queue text or up to
 ten attachments totaling 20 MiB, paste clipboard images directly into the composer,
-react with any emoji and take a reaction back, send typing indicators, mark a
-conversation read, download available attachments, and manage history jobs. Hovering
-a reaction names everyone behind it. Each
+preview attached images before sending them, react with any emoji and take a
+reaction back, send typing indicators, mark a conversation read, download available
+attachments, and manage history jobs. Hovering a reaction names everyone behind it. Each
 conversation row previews the newest message as soon as it arrives, rather than
 waiting for Google's own conversation update, labels it "You" or names the group
 member who sent it, and moves its unread badge with the same message. An open
@@ -415,8 +415,9 @@ browser is installed to cover the desktop app's rendering engine.
 
 Run `tools/check-uploads.mjs` the same way from the repository root in a fresh
 session to verify multi-photo selection, removal, and retry after an interrupted
-upload. It checks that a 4K photo fits its bubble on desktop and mobile, uploads
-byte-for-byte, and keeps its selection order in the synthetic bridge's outbox.
+upload. It checks that attached images show a preview in the composer, and that a
+4K photo fits its bubble on desktop and mobile, uploads byte-for-byte, and keeps
+its selection order in the synthetic bridge's outbox.
 
 Run `tools/check-video.mjs` the same way to verify that a video plays inside its
 bubble, keeps playing when its message updates, downloads under its own name, and
@@ -434,10 +435,10 @@ the thread stays in place. Repeat the playback checks with the voice note
 
 `tools/check-performance.mjs` runs against the same fixture. It checks live
 message updates, lazy reaction menus, background import updates, cached navigation,
-pending sends in empty threads, and attachment cleanup. It also measures redraws
-with 1,500 messages and search with 2,000 synthetic conversations, and checks that
-reordering that list animates only the rows on screen and that the list keeps up
-while the window is given no frames:
+pending sends in empty threads, attachment cleanup, and the media cache limit. It
+also measures redraws with 1,500 messages and search with 2,000 synthetic
+conversations, and checks that reordering that list animates only the rows on
+screen and that the list keeps up while the window is given no frames:
 
 ```sh
 playwright-cli -s=performance open http://127.0.0.1:PORT --browser chrome

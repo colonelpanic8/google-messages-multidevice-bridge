@@ -163,19 +163,18 @@ func (b *Bridge) prepare() error {
 		return err
 	}
 	for _, kind := range []string{"message", "conversation"} {
-		records, err := b.Store.Latest(kind)
-		if err != nil {
+		var upgrades []provider.Snapshot
+		if _, err := b.Store.EachLatest(kind, func(raw json.RawMessage) error {
+			snap, legacy, err := provider.NormalizeLegacy(kind, raw)
+			if legacy && err == nil {
+				upgrades = append(upgrades, snap)
+			}
+			return err
+		}); err != nil {
 			return err
 		}
-		for _, raw := range records {
-			snap, legacy, err := provider.NormalizeLegacy(kind, raw)
-			if err != nil {
-				return err
-			}
-			if !legacy {
-				continue
-			}
-			if _, err = b.Store.Apply(snap.Event, snap.Private, nil); err != nil {
+		for _, snap := range upgrades {
+			if _, err := b.Store.Apply(snap.Event, snap.Private, nil); err != nil {
 				return err
 			}
 		}
@@ -312,18 +311,14 @@ func (b *Bridge) sendOne(ctx context.Context) (bool, error) {
 	if p == nil || ctx.Err() != nil {
 		return false, nil
 	}
-	records, err := b.Store.Latest("outbox")
+	records, err := b.Store.Queued("outbox")
 	if err != nil {
 		return false, err
 	}
-	var queued []model.Outbox
-	for _, raw := range records {
-		var item model.Outbox
-		if err := json.Unmarshal(raw, &item); err != nil {
+	queued := make([]model.Outbox, len(records))
+	for i, raw := range records {
+		if err := json.Unmarshal(raw, &queued[i]); err != nil {
 			return false, err
-		}
-		if item.State == "queued" {
-			queued = append(queued, item)
 		}
 	}
 	sort.Slice(queued, func(i, j int) bool { return queued[i].Created.Before(queued[j].Created) })

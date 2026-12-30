@@ -118,8 +118,10 @@ func (b *Bridge) SaveUpload(name, contentType string, data []byte) (model.Upload
 	}
 	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
 	raw, _ := json.Marshal([]string{name, typ})
-	sum := sha256.Sum256(append(raw, data...))
-	id := hex.EncodeToString(sum[:])
+	hash := sha256.New()
+	hash.Write(raw)
+	hash.Write(data)
+	id := hex.EncodeToString(hash.Sum(nil))
 	if existing, err := b.upload(id); err == nil {
 		return existing, nil
 	} else if !errors.Is(err, store.ErrNotFound) {

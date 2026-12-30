@@ -433,7 +433,7 @@ function loadAll({ track = (key, work) => work({}) } = {}) {
     const [st, cs, os, hs] = await Promise.all([
       fetchStep("status", "/v1/status"),
       fetchStep("conversations", "/v1/conversations"),
-      fetchStep("outbox", "/v1/outbox"),
+      fetchStep("outbox", "/v1/outbox?confirmed=0"),
       fetchStep("history", "/v1/history").catch((error) => ({ error })),
     ]);
     if (requestGeneration !== generation) return;
@@ -1039,8 +1039,11 @@ function reportUnread() {
 // --- Thread -----------------------------------------------------------------
 
 const MEDIA_PREVIEWS = "img.preview, audio.preview, video.preview";
+// Media stays loaded for rows scrolled out of the thread up to this many bytes.
+const PREVIEW_CACHE_BYTES = 64 * 1024 * 1024;
 const previewCache = new Map();
 const resolvedPreviews = new Map();
+const imageSizes = new Map();
 let previewAbort = new AbortController();
 let viewedPreview;
 const previewObserver =
@@ -1064,6 +1067,31 @@ function clearPreviews() {
     pending.then((url) => URL.revokeObjectURL(url)).catch(() => {});
   previewCache.clear();
   resolvedPreviews.clear();
+  imageSizes.clear();
+}
+// Moves the preview to the end of the map, which is ordered by last use.
+function loadedPreview(id) {
+  const preview = resolvedPreviews.get(id);
+  if (!preview) return undefined;
+  resolvedPreviews.delete(id);
+  resolvedPreviews.set(id, preview);
+  return preview.url;
+}
+function trimPreviews(incoming) {
+  let total = incoming;
+  for (const { size } of resolvedPreviews.values()) total += size;
+  if (total <= PREVIEW_CACHE_BYTES) return;
+  const used = new Set([viewedPreview?.fullID]);
+  for (const media of $("rows").querySelectorAll(MEDIA_PREVIEWS))
+    used.add(media.dataset.attachmentId);
+  for (const [id, { url, size }] of resolvedPreviews) {
+    if (used.has(id) || $("image-viewer").src === url) continue;
+    URL.revokeObjectURL(url);
+    resolvedPreviews.delete(id);
+    previewCache.delete(id);
+    total -= size;
+    if (total <= PREVIEW_CACHE_BYTES) return;
+  }
 }
 function unobservePreviews(node) {
   for (const media of node.querySelectorAll(MEDIA_PREVIEWS))
@@ -1099,7 +1127,10 @@ function previewURL(id, mime) {
         const url = URL.createObjectURL(
           mime && blob.type !== mime ? new Blob([blob], { type: mime }) : blob,
         );
-        if (previewCache.get(id) === pending) resolvedPreviews.set(id, url);
+        if (previewCache.get(id) === pending) {
+          trimPreviews(blob.size);
+          resolvedPreviews.set(id, { url, size: blob.size });
+        }
         return url;
       })
       .catch((error) => {
@@ -1165,8 +1196,19 @@ function renderAttachment(message, index, readOnly) {
     rowData.set(img, { message, index, readOnly });
     img.onerror = () =>
       bubble.replaceWith(renderFileAttachment(attachment, readOnly));
+    img.onload = () => {
+      imageSizes.set(attachment.id, [img.naturalWidth, img.naturalHeight]);
+      img.style.width = img.style.aspectRatio = "";
+    };
     bubble.append(img);
-    const cached = resolvedPreviews.get(attachment.id);
+    const cached = loadedPreview(attachment.id);
+    // Hold the space of an image that has to load again, or the thread jumps.
+    const size = !cached && imageSizes.get(attachment.id);
+    if (size) {
+      const [width, height] = size;
+      img.style.width = `${Math.min(width, (360 * width) / height)}px`;
+      img.style.aspectRatio = `${width} / ${height}`;
+    }
     if (cached) img.src = cached;
     else if (previewObserver) previewObserver.observe(img);
     else void loadPreview(img);
@@ -1230,7 +1272,7 @@ function renderVideo(attachment, readOnly) {
     if (width && height && !bubble.contains(document.fullscreenElement))
       bubble.style.containIntrinsicSize = `${width}px ${height}px`;
   }).observe(bubble);
-  const cached = resolvedPreviews.get(attachment.id);
+  const cached = loadedPreview(attachment.id);
   if (cached) video.src = cached;
   else if (previewObserver) previewObserver.observe(video);
   else void loadPreview(video);
@@ -1277,7 +1319,7 @@ function renderFileAttachment(attachment, readOnly) {
   if (playable) {
     const audio = previewPlayer("audio", attachment);
     info.append(audio);
-    const cached = resolvedPreviews.get(attachment.id);
+    const cached = loadedPreview(attachment.id);
     if (cached) audio.src = cached;
     else if (previewObserver) previewObserver.observe(audio);
     else void loadPreview(audio);
@@ -2624,6 +2666,93 @@ function renderNewChat() {
   composePicker.render();
 }
 
+const THUMBNAIL_HEIGHT = 88;
+const draftThumbnails = new WeakMap();
+let thumbnailQueue = Promise.resolve();
+async function drawThumbnail(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const { naturalWidth, naturalHeight } = img;
+    const width = Math.min(
+      160,
+      Math.max(56, (THUMBNAIL_HEIGHT * naturalWidth) / naturalHeight),
+    );
+    const density = Math.min(2, window.devicePixelRatio || 1);
+    const canvas = el("canvas");
+    canvas.width = Math.round(width * density);
+    canvas.height = Math.round(THUMBNAIL_HEIGHT * density);
+    canvas.style.width = `${width}px`;
+    const scale = Math.max(
+      canvas.width / naturalWidth,
+      canvas.height / naturalHeight,
+    );
+    const context = canvas.getContext("2d");
+    context.imageSmoothingQuality = "high";
+    context.drawImage(
+      img,
+      (canvas.width - naturalWidth * scale) / 2,
+      (canvas.height - naturalHeight * scale) / 2,
+      naturalWidth * scale,
+      naturalHeight * scale,
+    );
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+// Drawn one at a time and kept only at display size: ten camera photos decoded
+// at full resolution take hundreds of megabytes.
+function draftThumbnail(file) {
+  let thumbnail = draftThumbnails.get(file);
+  if (!thumbnail) {
+    thumbnail = { canvas: undefined };
+    thumbnail.drawn = thumbnailQueue = thumbnailQueue.then(async () => {
+      thumbnail.canvas = await drawThumbnail(file).catch(() => null);
+    });
+    draftThumbnails.set(file, thumbnail);
+  }
+  return thumbnail;
+}
+function showDraftImage(file) {
+  const url = URL.createObjectURL(file);
+  $("image-viewer").src = url;
+  $("image-viewer").alt = file.name;
+  imageStatus("");
+  $("image-dialog").addEventListener("close", () => URL.revokeObjectURL(url), {
+    once: true,
+  });
+  $("image-dialog").showModal();
+}
+function draftAttachment(file, remove) {
+  const label = `${file.name} (${formatSize(file.size)})`;
+  const chip = () => {
+    const node = el("span", label, "chip");
+    if (remove) node.append(remove);
+    return node;
+  };
+  const thumbnail = file.type.startsWith("image/") && draftThumbnail(file);
+  if (!thumbnail || thumbnail.canvas === null) return chip();
+  const tile = el("span", undefined, "draft-image");
+  const view = button(undefined, "draft-image-view", () =>
+    showDraftImage(file),
+  );
+  view.title = label;
+  view.setAttribute("aria-label", `View ${file.name}`);
+  tile.append(view);
+  if (remove) tile.append(remove);
+  if (thumbnail.canvas) view.append(thumbnail.canvas);
+  else
+    void thumbnail.drawn.then(() => {
+      if (thumbnail.canvas) view.append(thumbnail.canvas);
+      // Some formats, such as HEIC, cannot be drawn by every browser.
+      else tile.replaceWith(chip());
+    });
+  return tile;
+}
+
 let renderedAttachmentsKey = "";
 function renderSelectedAttachments() {
   const files = pendingSends.get(selected)?.files || selectedFiles;
@@ -2634,18 +2763,17 @@ function renderSelectedAttachments() {
   const chips = $("selected-attachments");
   chips.replaceChildren();
   for (const [index, file] of files.entries()) {
-    const chip = el("span", `${file.name} (${formatSize(file.size)})`, "chip");
+    let remove;
     if (!disabled) {
-      const remove = button("", "chip-remove", () => {
+      remove = button("", "chip-remove", () => {
         selectedFiles = selectedFiles.filter((_, i) => i !== index);
         draftFiles.set(selected, selectedFiles);
         invalidate("compose");
       });
       remove.setAttribute("aria-label", `Remove ${file.name}`);
       remove.append(icon("close"));
-      chip.append(remove);
     }
-    chips.append(chip);
+    chips.append(draftAttachment(file, remove));
   }
   if (files.length) {
     const total = files.reduce((sum, file) => sum + file.size, 0);

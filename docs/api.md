@@ -39,7 +39,7 @@ commit time. Unknown normalized Google status strings must remain displayable.
 | `POST /v1/conversations/{id}/typing`                                | Send an immediate, non-durable typing update; returns 204                                      |
 | `POST /v1/conversations/{id}/read`                                  | Send an immediate, explicit read receipt; returns 204                                          |
 | `POST /v1/uploads?name={filename}`                                  | Store one encrypted local upload from the raw request body; returns 201                        |
-| `GET /v1/outbox`                                                    | Durable operation records and snapshot `cursor`                                                |
+| `GET /v1/outbox`                                                    | Durable operation records and snapshot `cursor`; `confirmed=0` omits confirmed sends            |
 | `GET /v1/outbox/{idempotency_key}`                                  | One durable operation record                                                                   |
 | `POST /v1/messages`                                                 | Queue a durable text and/or attachment message                                                 |
 | `POST /v1/outbox/{idempotency_key}/cancel`                          | Cancel only while queued; returns 409 after an attempt starts                                  |
@@ -395,8 +395,8 @@ returns `{"messages":[…],"cursor":N}`, newest first. `q` is a case-insensitive
 substring of the text or subject, `since` an RFC 3339 time, `direction` `incoming`
 or `outgoing`, and `limit` 1–500 (default 100). `conversation_id` restricts the
 search to one conversation's whole stored history and returns 404 for an unknown
-conversation. Otherwise, with `since`, only conversations updated since then are
-read, so polling a recent window stays cheap. Every event after `cursor` covers
+conversation. With `since`, only messages from then on are read, so polling a recent
+window stays cheap. Every event after `cursor` covers
 what the response may have missed, which lets a client wait for a new match by
 replaying `/v1/events` from it.
 

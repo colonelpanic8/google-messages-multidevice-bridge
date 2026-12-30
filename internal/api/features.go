@@ -1,11 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"errors"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/bridge"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/model"
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/provider"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -47,7 +47,7 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 			filtered = filtered[:limit]
 		}
 		book.Contacts = filtered
-		writeJSON(w, book)
+		writeLargeJSON(w, r, book)
 	})
 	mux.HandleFunc("POST /v1/conversations", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -125,7 +125,10 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 		// over a slow uplink.
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadTimeout))
 		r.Body = http.MaxBytesReader(w, r.Body, provider.MaxAttachmentBytes)
-		data, err := io.ReadAll(r.Body)
+		// Sized up front, so a large upload is not copied as its buffer grows.
+		var body bytes.Buffer
+		body.Grow(int(min(max(r.ContentLength, 0), provider.MaxAttachmentBytes)) + bytes.MinRead)
+		_, err := body.ReadFrom(r.Body)
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			apiError(w, provider.ErrTooLarge)
@@ -135,7 +138,7 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 			http.Error(w, "upload interrupted", http.StatusBadRequest)
 			return
 		}
-		out, err := b.SaveUpload(r.URL.Query().Get("name"), r.Header.Get("Content-Type"), data)
+		out, err := b.SaveUpload(r.URL.Query().Get("name"), r.Header.Get("Content-Type"), body.Bytes())
 		if err != nil {
 			apiError(w, err)
 			return
@@ -168,7 +171,7 @@ func registerFeatures(mux *http.ServeMux, b *bridge.Bridge) {
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"jobs": jobs, "cursor": cursor})
+		writeLargeJSON(w, r, map[string]any{"jobs": jobs, "cursor": cursor})
 	})
 	mux.HandleFunc("POST /v1/history/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		job, err := b.Store.PauseHistory(r.PathValue("id"))
