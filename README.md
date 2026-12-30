@@ -316,7 +316,8 @@ bridge URL once, keeps the bridge token in the OS keyring (or a private file und
 the app config directory when no secret service is running), unlocks automatically
 on launch, shows a tray icon with the unread count in the window title and badge,
 closes to the tray, and raises desktop notifications for new incoming messages while
-it is running.
+it is running. To stop it, choose Quit from the ⋮ menu or the tray menu, or press
+Ctrl+Q.
 
 Because the client is bundled, the shell's native commands — the keyring, OS
 notifications, and opening links externally — are reachable only from local content.
