@@ -211,6 +211,11 @@ fn clear_token(paths: State<Paths>) {
 }
 
 #[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
 fn set_unread(app: AppHandle, unread: State<Unread>, count: u32) {
     *unread.0.lock().unwrap() = count;
     if let Some(window) = app.get_webview_window("main") {
@@ -588,6 +593,7 @@ fn main() {
             get_token,
             save_token,
             clear_token,
+            quit,
             set_unread,
             notify,
             save_file,

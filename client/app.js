@@ -5728,6 +5728,21 @@ function takeTokenFromURL() {
 }
 
 if (desktop) {
+  // Closing the window only hides it to the tray.
+  const quit = () => void desktop("quit").catch(() => {});
+  $("quit").hidden = false;
+  $("quit").onclick = quit;
+  document.addEventListener("keydown", (event) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "q"
+    ) {
+      event.preventDefault();
+      quit();
+    }
+  });
   $("connect-form").onsubmit = async (event) => {
     event.preventDefault();
     $("connect-error").textContent = "";

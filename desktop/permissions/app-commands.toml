@@ -12,6 +12,7 @@ commands.allow = [
   "get_token",
   "save_token",
   "clear_token",
+  "quit",
   "set_unread",
   "notify",
   "save_file",
