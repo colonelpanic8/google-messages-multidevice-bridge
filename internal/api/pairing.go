@@ -153,6 +153,9 @@ func pairingCredentials(w http.ResponseWriter, r *http.Request, b *bridge.Bridge
 		Ticket      string            `json:"ticket"`
 		Cookies     map[string]string `json:"cookies"`
 		EnrollAgent bool              `json:"enroll_agent,omitempty"`
+		// BotGuardToken is the JSON string produced by libgm.BotGuardExtractJS in
+		// the signed-in browser, used only if Google asks for attestation.
+		BotGuardToken string `json:"botguard_token,omitempty"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -160,7 +163,7 @@ func pairingCredentials(w http.ResponseWriter, r *http.Request, b *bridge.Bridge
 		http.Error(w, "invalid pairing handoff", 400)
 		return
 	}
-	err := b.SubmitPairingCookies(req.Ticket, req.Cookies)
+	err := b.SubmitPairingCredentials(req.Ticket, req.Cookies, req.BotGuardToken)
 	if errors.Is(err, bridge.ErrPairingTicket) {
 		http.Error(w, "invalid or expired pairing ticket", http.StatusForbidden)
 		return

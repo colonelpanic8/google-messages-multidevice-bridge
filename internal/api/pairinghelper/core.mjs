@@ -23,6 +23,33 @@ export const COOKIE_SPECS = Object.freeze([
   }),
 ]);
 
+// The bridge rejects larger BotGuard results; real ones are under 2 KiB.
+export const MAX_BOTGUARD_TOKEN = 16 * 1024;
+
+// botGuardResult runs the optional browser check and always yields a string for
+// the bridge: the token JSON, or an error JSON it can report. A failed check
+// never blocks the handoff, because Google asks for one only on some accounts.
+export async function botGuardResult(mintBotGuard) {
+  if (typeof mintBotGuard !== "function") return undefined;
+  try {
+    const token = await mintBotGuard();
+    if (
+      typeof token === "string" &&
+      token !== "" &&
+      token.length <= MAX_BOTGUARD_TOKEN
+    ) {
+      return token;
+    }
+    return JSON.stringify({ error: "the browser check returned no token" });
+  } catch (error) {
+    const reason =
+      error instanceof PairingHelperError
+        ? error.code
+        : "the browser check failed";
+    return JSON.stringify({ error: reason });
+  }
+}
+
 export class PairingHelperError extends Error {
   constructor(code) {
     super(code);
@@ -109,6 +136,7 @@ export async function handoffCredentials({
   fetchImpl,
   enrollAgent = false,
   retainPermissions = false,
+  mintBotGuard,
 }) {
   const origin = validateBridgeURL(bridgeURL);
   if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
@@ -117,14 +145,18 @@ export async function handoffCredentials({
   const origins = requestedOrigins(origin);
   let granted = false;
   let cookies;
+  let botguard;
   let body;
   try {
     granted = await requestPermissions({ origins });
     if (!granted) {
       throw new PairingHelperError("permission-denied");
     }
+    // Mint before reading cookies: loading Messages for Web can rotate them.
+    botguard = await botGuardResult(mintBotGuard);
     cookies = await collectAllowedCookies(getCookie);
     const payload = { ticket, cookies };
+    if (botguard !== undefined) payload.botguard_token = botguard;
     if (enrollAgent) payload.enroll_agent = true;
     body = JSON.stringify(payload);
     const response = await fetchImpl(`${origin}/v1/pairing/credentials`, {
@@ -153,6 +185,7 @@ export async function handoffCredentials({
     return { origin, ...(agentToken ? { agentToken } : {}) };
   } finally {
     cookies = undefined;
+    botguard = undefined;
     body = undefined;
     ticket = "";
     if (granted && !retainPermissions) {
@@ -170,6 +203,7 @@ export async function pollPairingAgent({
   removePermissions,
   getCookie,
   fetchImpl,
+  mintBotGuard,
 }) {
   const origin = validateBridgeURL(bridgeURL);
   if (
@@ -201,6 +235,7 @@ export async function pollPairingAgent({
     getCookie,
     fetchImpl,
     retainPermissions: true,
+    mintBotGuard,
   });
   return true;
 }

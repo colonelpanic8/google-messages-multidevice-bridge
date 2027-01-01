@@ -30,13 +30,35 @@ const ServerErrorRetryInterval = 1 * time.Second
 // must never be replayed transparently: the phone may have processed the first
 // attempt even when the relay answered with a server error.
 func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string, data proto.Message, contentType string, longPoll, noRetry bool) (*http.Response, error) {
+	return c.makeProtobufHTTPRequestFull(ctx, protobufHTTPRequest{
+		URL:         url,
+		Data:        data,
+		ContentType: contentType,
+		LongPoll:    longPoll,
+		NoRetry:     noRetry,
+	})
+}
+
+// protobufHTTPRequest carries the options of makeProtobufHTTPRequestFull.
+// Headers override the default relay headers; an empty value deletes one.
+type protobufHTTPRequest struct {
+	URL         string
+	Data        proto.Message
+	ContentType string
+	LongPoll    bool
+	NoRetry     bool
+	Headers     map[string]string
+}
+
+func (c *Client) makeProtobufHTTPRequestFull(ctx context.Context, params protobufHTTPRequest) (*http.Response, error) {
+	url, contentType, longPoll, noRetry := params.URL, params.ContentType, params.LongPoll, params.NoRetry
 	var body []byte
 	var err error
 	switch contentType {
 	case ContentTypeProtobuf:
-		body, err = proto.Marshal(data)
+		body, err = proto.Marshal(params.Data)
 	case ContentTypePBLite:
-		body, err = pblite.Marshal(data)
+		body, err = pblite.Marshal(params.Data)
 	default:
 		return nil, fmt.Errorf("unknown request content type %s", contentType)
 	}
@@ -53,6 +75,13 @@ func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string,
 			return nil, err
 		}
 		util.BuildRelayHeaders(req, contentType, "*/*")
+		for k, v := range params.Headers {
+			if v != "" {
+				req.Header.Set(k, v)
+			} else {
+				req.Header.Del(k)
+			}
+		}
 		c.AuthData.AddCookiesToRequest(req)
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
@@ -117,13 +146,20 @@ func typedHTTPResponse[T proto.Message](resp *http.Response, err error) (parsed 
 			Str("response_body", base64.StdEncoding.EncodeToString(body))
 		httpErr := events.HTTPError{Resp: resp, Body: body}
 		retErr = httpErr
-		var errorResp gmproto.ErrorResponse
-		errErr := decodeProtoResp(body, resp.Header.Get("Content-Type"), &errorResp)
+		errorResp := &gmproto.ErrorResponse{}
+		errErr := decodeProtoResp(body, resp.Header.Get("Content-Type"), errorResp)
+		if errErr != nil {
+			basicResp := &gmproto.BasicErrorResponse{}
+			if decodeProtoResp(body, resp.Header.Get("Content-Type"), basicResp) == nil {
+				logEvt = logEvt.AnErr("error_details_parse_err", errErr)
+				errorResp, errErr = &gmproto.ErrorResponse{Type: basicResp.Type, Message: basicResp.Message}, nil
+			}
+		}
 		if errErr == nil && errorResp.Message != "" {
-			logEvt = logEvt.Any("response_proto_err", &errorResp)
+			logEvt = logEvt.Any("response_proto_err", errorResp)
 			retErr = events.RequestError{
 				HTTP: &httpErr,
-				Data: &errorResp,
+				Data: errorResp,
 			}
 		} else {
 			logEvt = logEvt.AnErr("proto_parse_err", errErr)

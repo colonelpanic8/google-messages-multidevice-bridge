@@ -26,6 +26,7 @@ lint:
     node --check tools/check-video.mjs
     node --check internal/api/pairinghelper/setup.mjs
     node --check internal/api/pairinghelper/service-worker.js
+    node --check internal/api/pairinghelper/botguard.mjs
 
 test:
     go test -race ./... go.mau.fi/mautrix-gmessages/pkg/libgm/...

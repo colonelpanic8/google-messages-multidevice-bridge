@@ -77,7 +77,10 @@ func (c *Client) signInGaiaInitial(ctx context.Context) (*gmproto.SignInGaiaResp
 	)
 }
 
-func (c *Client) signInGaiaGetToken(ctx context.Context) (*gmproto.SignInGaiaResponse, error) {
+// signInGaiaGetToken registers the refresh key. A non-nil BotGuard token, minted
+// in a browser after Google answered with ErrAttestationRequired, is sent with
+// the user agent and client hints of the browser that minted it.
+func (c *Client) signInGaiaGetToken(ctx context.Context, token *BotGuardToken) (*gmproto.SignInGaiaResponse, error) {
 	pubKey, err := c.AuthData.RefreshKey.GetPublicKey()
 	if err != nil {
 		return nil, err
@@ -91,9 +94,13 @@ func (c *Client) signInGaiaGetToken(ctx context.Context) (*gmproto.SignInGaiaRes
 	payload.Inner.SomeData = &gmproto.SignInGaiaRequest_Inner_Data{
 		SomeData: key,
 	}
-	resp, err := typedHTTPResponse[*gmproto.SignInGaiaResponse](
-		c.makeProtobufHTTPRequestContext(ctx, util.SignInGaiaURL, payload, ContentTypePBLite, false, false),
-	)
+	payload.Inner.BotGuardToken = token.GetToken()
+	resp, err := typedHTTPResponse[*gmproto.SignInGaiaResponse](c.makeProtobufHTTPRequestFull(ctx, protobufHTTPRequest{
+		URL:         util.SignInGaiaURL,
+		Data:        payload,
+		ContentType: ContentTypePBLite,
+		Headers:     token.GetHeaders(),
+	}))
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +304,7 @@ type GaiaPairingState struct {
 }
 
 func (c *Client) DoGaiaPairing(ctx context.Context, emojiCallback func(string)) error {
-	pairingEmoji, ps, err := c.StartGaiaPairing(ctx, ctx)
+	pairingEmoji, ps, err := c.StartGaiaPairing(ctx, ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -319,11 +326,15 @@ func (c *Client) DoGaiaPairing(ctx context.Context, emojiCallback func(string)) 
 	return nil
 }
 
-func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingSession, error) {
+// StartGaiaPairing begins Google account pairing. Pass a nil token first; when
+// Google answers with events.ErrAttestationRequired, mint a BotGuard token in
+// the signed-in browser and call again once with it. A failed attempt does not
+// change client state.
+func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context, token *BotGuardToken) (string, *PairingSession, error) {
 	if !c.AuthData.HasCookies() {
 		return "", nil, ErrNoCookies
 	}
-	sigResp, err := c.signInGaiaGetToken(ctx)
+	sigResp, err := c.signInGaiaGetToken(ctx, token)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to prepare gaia pairing: %w", err)
 	}

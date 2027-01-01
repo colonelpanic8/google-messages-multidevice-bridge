@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/colonelpanic8/google-messages-multidevice-bridge/internal/store"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 var ErrPairing = errors.New("pairing in progress")
@@ -59,7 +61,7 @@ func (b *Bridge) PairingStatus() PairingState {
 			b.pairingState.Ticket = ""
 			b.pairingState.Emoji = ""
 			b.pairingState.QR, b.pairingState.PairingCode = "", ""
-			b.pairCookies = nil
+			b.pairCookies, b.pairBotGuard = nil, nil
 			clearErr = b.Store.ClearPairingAttempt()
 		}
 	}
@@ -201,7 +203,7 @@ func (b *Bridge) beginPairing(reuseSignIn, newPhone bool) (PairingState, error) 
 		state.Ticket = ""
 		state.Detail = "Reconnecting with your saved Google sign-in; keep your phone nearby"
 		state.CanRepair = true
-		b.pairCookies = cookies
+		b.pairCookies, b.pairBotGuard = cookies, nil
 	}
 	b.pairingState = state
 	b.mu.Unlock()
@@ -214,6 +216,40 @@ func (b *Bridge) beginPairing(reuseSignIn, newPhone bool) (PairingState, error) 
 var cookieNames = map[string]bool{"SID": true, "HSID": true, "OSID": true, "SSID": true, "APISID": true, "SAPISID": true, "__Secure-1PSIDTS": false}
 
 func (b *Bridge) SubmitPairingCookies(ticket string, cookies map[string]string) error {
+	return b.SubmitPairingCredentials(ticket, cookies, "")
+}
+
+// maxBotGuardToken bounds the helper's BotGuard result; real snapshots are
+// under 2 KiB.
+const maxBotGuardToken = 16 << 10
+
+// botGuardOffer is what the pairing helper sent for Google's BotGuard
+// challenge: a token, or the reason the browser could not mint one. It is held
+// in memory for one attempt and used only if Google asks for attestation.
+type botGuardOffer struct {
+	token  *libgm.BotGuardToken
+	reason string
+}
+
+// SubmitPairingCredentials accepts the helper's cookies and, optionally, the
+// JSON result of libgm.BotGuardExtractJS run in the signed-in browser.
+func (b *Bridge) SubmitPairingCredentials(ticket string, cookies map[string]string, botguard string) error {
+	if len(botguard) > maxBotGuardToken {
+		return ErrInvalid
+	}
+	var offer *botGuardOffer
+	if botguard != "" {
+		token, err := libgm.ParseBotGuardToken(botguard)
+		var clientErr libgm.BotGuardClientError
+		switch {
+		case errors.As(err, &clientErr):
+			offer = &botGuardOffer{reason: shortReason(clientErr.Message)}
+		case err != nil:
+			offer = &botGuardOffer{reason: "the helper sent an unreadable token"}
+		default:
+			offer = &botGuardOffer{token: token}
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.pairingState.State != "waiting_for_login" || time.Now().After(b.pairingState.Expires) || len(ticket) != 43 || subtle.ConstantTimeCompare([]byte(ticket), []byte(b.pairingState.Ticket)) != 1 {
@@ -233,7 +269,7 @@ func (b *Bridge) SubmitPairingCookies(ticket string, cookies map[string]string) 
 			clean[name] = value
 		}
 	}
-	b.pairCookies = clean
+	b.pairCookies, b.pairBotGuard = clean, offer
 	b.pairingState.State = "connecting"
 	b.pairingState.Ticket = ""
 	b.pairingState.Detail = "Contacting Google to pair your phone"
@@ -288,7 +324,7 @@ func (b *Bridge) cancelPairing() (PairingState, <-chan struct{}, bool) {
 		b.pairingState.Ticket = ""
 		b.pairingState.Emoji = ""
 		b.pairingState.QR, b.pairingState.PairingCode = "", ""
-		b.pairCookies = nil
+		b.pairCookies, b.pairBotGuard = nil, nil
 	}
 	state := b.pairingState
 	b.mu.Unlock()
@@ -318,7 +354,7 @@ func (b *Bridge) finishPairingReason(state, reason, detail string, generation ui
 	b.pairingState.Ticket = ""
 	b.pairingState.Emoji = ""
 	b.pairingState.QR, b.pairingState.PairingCode = "", ""
-	b.pairCookies = nil
+	b.pairCookies, b.pairBotGuard = nil, nil
 	clearErr := b.Store.ClearPairingAttempt()
 	b.mu.Unlock()
 	if clearErr != nil {
@@ -381,6 +417,7 @@ func (b *Bridge) processPairing(ctx context.Context) error {
 		}
 		cookies := b.pairCookies
 		b.pairCookies = nil
+		b.attemptBotGuard, b.pairBotGuard = b.pairBotGuard, nil
 		b.pairCancel = cancel
 		done := make(chan struct{})
 		b.pairDone = done
@@ -414,6 +451,7 @@ func (b *Bridge) processPairing(ctx context.Context) error {
 		canceled := callCtx.Err() != nil
 		cancel()
 		b.mu.Lock()
+		b.attemptBotGuard = nil
 		if b.pairDone == done {
 			b.pairCancel = nil
 			b.pairDone = nil
@@ -457,7 +495,7 @@ func (b *Bridge) commitPairedSession(ctx context.Context, generation uint64, dat
 		b.pairingState.Detail = "Phone paired; connecting and loading history"
 		b.pairingState.Ticket, b.pairingState.Emoji = "", ""
 		b.pairingState.QR, b.pairingState.PairingCode = "", ""
-		b.pairCookies = nil
+		b.pairCookies, b.pairBotGuard = nil, nil
 	}
 	b.mu.Unlock()
 	if err != nil {
@@ -465,4 +503,22 @@ func (b *Bridge) commitPairedSession(ctx context.Context, generation uint64, dat
 		return fmt.Errorf("%w: %v", ErrStorage, err)
 	}
 	return nil
+}
+
+// shortReason keeps a browser-reported failure printable and short enough for
+// the pairing status.
+func shortReason(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if runes := []rune(s); len(runes) > 160 {
+		s = string(runes[:160])
+	}
+	if s == "" {
+		return "unknown error"
+	}
+	return s
 }

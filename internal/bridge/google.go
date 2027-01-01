@@ -277,7 +277,11 @@ func (g *googleConnection) Run(b *Bridge, ctx context.Context, offline bool, coo
 		if cookies != nil {
 			pairCtx, done := context.WithTimeout(providerCtx, 3*time.Minute)
 			defer done()
-			code, session, err := g.client.StartGaiaPairing(pairCtx, providerCtx)
+			b.mu.Lock()
+			offer := b.attemptBotGuard
+			b.attemptBotGuard = nil
+			b.mu.Unlock()
+			code, session, err := startGaiaPairing(pairCtx, providerCtx, g.client.StartGaiaPairing, offer)
 			if err != nil {
 				started <- fmt.Errorf("could not start Google pairing: %w", err)
 				return
@@ -344,3 +348,28 @@ func (g *googleConnection) Run(b *Bridge, ctx context.Context, offline bool, coo
 }
 
 func (*googleConnection) TransactionID() string { return provider.NewTransactionID() }
+
+type gaiaStarter func(ctx, bgCtx context.Context, token *libgm.BotGuardToken) (string, *libgm.PairingSession, error)
+
+// startGaiaPairing follows Messages for Web: it calls SignInGaia without a
+// token and, only when Google answers with error 49 (attestation required),
+// retries exactly once with the BotGuard token the pairing helper minted in
+// the signed-in browser.
+func startGaiaPairing(ctx, bgCtx context.Context, start gaiaStarter, offer *botGuardOffer) (string, *libgm.PairingSession, error) {
+	code, session, err := start(ctx, bgCtx, nil)
+	if !errors.Is(err, events.ErrAttestationRequired) {
+		return code, session, err
+	}
+	switch {
+	case offer == nil:
+		return "", nil, fmt.Errorf("google asked for a browser check that this pairing helper cannot provide; download the helper again from Pair / Re-pair, reload it, and use browser sign-in: %w", err)
+	case offer.token == nil:
+		return "", nil, fmt.Errorf("google asked for a browser check, but the pairing helper could not complete it (%s): %w", offer.reason, err)
+	}
+	offer.token.Token.IsRetry = 1
+	code, session, err = start(ctx, bgCtx, offer.token)
+	if errors.Is(err, events.ErrAttestationRequired) {
+		return "", nil, fmt.Errorf("google did not accept the browser check; start browser sign-in again: %w", err)
+	}
+	return code, session, err
+}
