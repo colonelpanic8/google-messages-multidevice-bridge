@@ -167,6 +167,15 @@ from any bridge client. The helper checks once a minute for a pending pairing ti
 and supplies fresh Google credentials in the background. Chrome only needs to be
 running and signed into the Google account; the setup page can remain closed.
 
+> [!NOTE]
+> Chrome profiles with Device Bound Session Credentials (DBSC) enabled rotate
+> `__Secure-1PSIDTS` every ~10-15 minutes, which can cause `HTTP 401: 16` session
+> expiry roughly 15 minutes after pairing. Background recovery helps supply fresh
+> cookies when starting a new re-pair, but does not keep DBSC-rotated cookies
+> alive in an existing session. To avoid 15-minute expiry, obtain cookies from a
+> non-DBSC browser session (such as a Firefox Private Window closed right after
+> handoff, or Chrome with DBSC disabled).
+
 The ticket is a 43-character, one-use capability scoped to credential handoff and
 expires after ten minutes. It is not the API token. The helper requests Google and
 bridge host access only on the explicit Connect click and reads only the allowlisted
