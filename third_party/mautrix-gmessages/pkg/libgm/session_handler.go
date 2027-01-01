@@ -264,9 +264,11 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 	requestID := msg.Message.SessionID
 	s.responseWaitersLock.Lock()
 	ch, ok := s.responseWaiters[requestID]
-	if !ok && isGaiaPairingAction(msg.Message.Action) {
+	if !ok && !msg.IsOld && isGaiaPairingAction(msg.Message.Action) {
 		// Gaia pairing responses carry a server-generated session ID rather than
 		// the request ID, so the only usable correlation is the pairing action.
+		// Restrict this fallback to live responses so replayed backlog messages
+		// from earlier pairing attempts cannot hijack an active pairing waiter.
 		if pendingID, found := s.gaiaPairingWaiters[msg.Message.Action]; found {
 			if ch, ok = s.responseWaiters[pendingID]; ok {
 				requestID = pendingID

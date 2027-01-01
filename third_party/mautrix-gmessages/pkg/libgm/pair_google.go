@@ -383,6 +383,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 	if err != nil {
 		return "", nil, err
 	}
+	c.sessionHandler.startAckInterval(lifecycle)
 	select {
 	case <-connected:
 	case <-pollResult:
@@ -390,6 +391,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 	case <-ctx.Done():
 		return "", nil, ctx.Err()
 	}
+	defer c.flushPairingAcks(bgCtx)
 	ps := NewPairingSession(*destRegDev)
 	clientInit, _, err := ps.PreparePayloads()
 	if err != nil {
@@ -428,6 +430,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 }
 
 func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (string, error) {
+	defer c.flushPairingAcks(ctx)
 	finishResp, err := c.sendGaiaPairingMessage(ctx, ps, gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED, ps.FinishPayload)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -530,7 +533,7 @@ func (c *Client) sendGaiaPairingMessage(ctx context.Context, sess *PairingSessio
 	if action == gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED {
 		msgType = gmproto.MessageType_BUGLE_MESSAGE
 	}
-	respCh, err := c.sessionHandler.sendAsyncMessage(ctx, SendMessageParams{
+	respCh, requestID, err := c.sessionHandler.sendAsyncMessageWithID(ctx, SendMessageParams{
 		Action:      action,
 		Data:        reqContainer,
 		DontEncrypt: true,
@@ -552,8 +555,27 @@ func (c *Client) sendGaiaPairingMessage(ctx context.Context, sess *PairingSessio
 		}
 		return &respDat, nil
 	case <-ctx.Done():
+		c.sessionHandler.cancelResponse(requestID, respCh)
 		return nil, ctx.Err()
 	}
+}
+
+const pairingAckFlushTimeout = 5 * time.Second
+
+func (c *Client) flushPairingAcks(ctx context.Context) {
+	if ctx == nil || ctx.Err() != nil {
+		c.lifecycleLock.Lock()
+		if c.lifecycle != nil {
+			ctx = c.lifecycle.ctx
+		}
+		c.lifecycleLock.Unlock()
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	ackCtx, cancel := context.WithTimeout(ctx, pairingAckFlushTimeout)
+	defer cancel()
+	c.sessionHandler.sendAckRequest(ackCtx)
 }
 
 func (c *Client) UnpairGaia(ctx context.Context) error {

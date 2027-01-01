@@ -200,11 +200,13 @@ func (c *Client) duplicateUpdate(id string, msg *IncomingRPCMessage) (bool, [32]
 }
 
 func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
+	isOld := rawMsg.BugleRoute == gmproto.BugleRoute_DataEvent && c.consumeSkip()
 	msg, err := c.decryptInternalMessage(rawMsg)
 	if err != nil {
 		c.Logger.Err(err).Str("message_id", rawMsg.ResponseID).Msg("Failed to decode incoming RPC message")
 		return
 	}
+	msg.IsOld = isOld
 
 	if c.sessionHandler.receiveResponse(msg) {
 		c.sessionHandler.queueMessageAck(msg.ResponseID)
@@ -230,9 +232,6 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 	case gmproto.BugleRoute_GaiaEvent:
 		c.handleGaiaPairingEvent(msg)
 	case gmproto.BugleRoute_DataEvent:
-		if c.consumeSkip() {
-			msg.IsOld = true
-		}
 		if !msg.IsOld {
 			c.onPhoneActivity("data event")
 		}
